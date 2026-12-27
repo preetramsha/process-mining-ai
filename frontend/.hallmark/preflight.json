@@ -1,0 +1,24 @@
+{
+  "scanned": "2026-12-28",
+  "findings": {
+    "fonts": "Inter + JetBrains Mono via Google Fonts (index.html)",
+    "palette": "Black/gold direction in src/index.css (user-stated brand, previous turn)",
+    "motion": "framer-motion 12 + gsap/@gsap/react (package.json)",
+    "spacing": "Tailwind CSS v4 scale via @tailwindcss/vite",
+    "framework": "Vite 6 + React 19, plain JavaScript (frontend/package.json)"
+  },
+  "preserve": [
+    "black and gold brand colours (user-stated)",
+    "no logo mark, typographic wordmark only (user-stated)",
+    "vertical top-to-bottom DFG flow (user-stated)",
+    "all wiring: /api/health, /api/sample, /api/analyze, sample load, CSV upload and drop handlers",
+    "all figures and copy facts already on screen (PM4Py results)",
+    "React Flow diagram, TanStack Charts and Chart.js canvas charts"
+  ],
+  "introduce": [
+    "Hallmark token block (tokens.css) and base.css via scaffold --brand --scope app",
+    "Hallmark stamp as first line of src/index.css",
+    "recomposed app screen: stat strip, diagram-led signature, tables over cards",
+    "sloplint before/after record against the running dev server"
+  ]
+}

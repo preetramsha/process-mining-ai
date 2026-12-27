@@ -1,0 +1,49 @@
+/* Hallmark · shape: app screen · genre: modern-minimal · theme: brand (slate and sky, restored by request) · redesign: full
+ * paper: oklch(12.9% 0.042 264) · accent: oklch(74.6% 0.16 232) · display: Inter · body: Inter
+ * nav: top bar with wordmark and API state, kept · signature: the vertical directly-follows diagram · states: loading, error, full
+ * axes: dark/grotesk-sans/chromatic-sky · posture: committed · contrast: pass · v2.0.0 */
+/* Hallmark · pre-emit critique: P4 H4 E4 S3 R5 V4 · weakest: S, a dashboard shell could be any tool; led with the real vertical diagram and a hairline stat strip instead of a KPI card wall */
+@import "tailwindcss";
+@import "./tokens.css";
+@import "./base.css" layer(base);
+
+/*
+ * Page-level rules for the process cockpit. Every colour and face below
+ * comes from tokens.css; this file adds only component chrome (React Flow
+ * controls, scrollbars, the active-press state, the upload focus ring).
+ */
+
+html,
+body {
+  overflow-x: clip;
+}
+
+body {
+  background: var(--color-paper);
+  color: var(--color-ink);
+}
+
+button {
+  transition-property: background-color, border-color, color, opacity, transform;
+  transition-duration: var(--dur-short);
+  transition-timing-function: var(--ease-out);
+}
+
+button:active {
+  transform: translateY(1px);
+}
+
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+label:focus-within {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: var(--color-paper-3);
+  border-radius: var(--radius-pill);
+}

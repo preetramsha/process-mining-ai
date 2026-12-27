@@ -1,0 +1,12 @@
+[project]
+name = "process-mining-ai"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "openpyxl>=3.1.5",
+    "pandas>=3.1.2",
+    "pm4py>=2.7.23.18",
+    "robyn>=0.88.0",
+]
