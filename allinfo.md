@@ -1235,4 +1235,152 @@ default `ImportWizard` (inner: `startPreview`, `suggestionHint`, `usedElsewhere`
 - Cross-checked frontend imports against `package.json` (hence the unused
   `@gsap/react` note) and endpoints in `api.py` against callers in `api.js`.
 
+---
+
+## 30. AI layer (Phases 1–5, added on `feature/agentic-ai`)
+
+### Architecture
+
+```
+React (:5173)  →  api.py (:8080)  →  ai-service (127.0.0.1:8091, Bun)  →  OpenCode 2.6.7 embedded host  →  provider
+```
+
+- **`ai-service/`** (Bun, exact deps `@opencode/sdk@2.6.7`, `@opencode/plugin@2.6.7`):
+  - `config.js` — repo/runtime paths (`data/ai/`), clean `XDG_CONFIG_HOME`
+    (`data/ai/opencode-config`), empty sandbox (`data/ai/sandbox`), SQLite DB
+    (`data/ai/opencode.db`), shared token (`AI_SIDECAR_TOKEN` env or
+    `data/ai/token`, atomic exclusive create, mode 0600), `AI_SIDECAR_PORT`
+    default 8091, host fixed `127.0.0.1`.
+  - `plugin.js` — agent `pm-analyst` (steps 50, generic system prompt), explicit
+    deny rules for every built-in tool (read/edit/write/glob/grep/list/shell/
+    bash/subagent/task/question/webfetch/websearch/external_directory/
+    apply_patch/patch/todowrite/skill/lsp/mcp/docs), permission evaluate hook
+    force-allows only the 8 custom read-only tools and force-denies everything
+    else; registers the tools via `ctx.tool.transform`.
+  - `tools.js` — `list_facts`, `get_fact`, `get_edge_stats`, `get_variant`,
+    `compare_variants`, `get_case_summary`, `segment`, `submit_plan` with strict
+    JSON schemas, input validation, no-context errors, output caps (≤20 KB),
+    live trace entries/step labels, `max_steps` enforcement, once-only
+    `submit_plan`.
+  - `opencode-host.js` — embedded host singleton/retry, catalog (chat models
+    only, `tools` flag, safe credential metadata only — raw credential values
+    never leave), `saveProviderApiKey`, `testConnection` (45 s cap, session
+    removed in `finally`), `runPlan` (session create in sandbox, context bound,
+    optional timeout only when positive `timeout_ms`, permission auto-reject
+    watchdog, step-limit interrupt, transcript extraction, session removal in
+    `finally`), `getPlanStatus`, `cancelPlan`, permission watcher, `closeHost`.
+  - `server.js` — Bearer auth on every route, `GET /health`, `GET /providers`,
+    `POST /providers/refresh`, `POST /providers/key`, `POST /test`,
+    `POST /plan`, `GET /plan/status`, `POST /cancel`; 2 MB body cap;
+    `idleTimeout:255` + whitespace keepalive for long/infinite plan calls;
+    request log only method/path/status/duration; SIGINT/SIGTERM shutdown.
+  - `tools.test.js` — 22 Bun tests for tools/permissions (no real model calls).
+- **`ai/`** (Python, stdlib + pandas):
+  - `settings.py` — gitignored `ai-settings.json`, atomic locked writes,
+    defaults (enabled off, auto_generate off, timeout_seconds 0 = infinite,
+    max_agent_steps 8, sharing_level 1, sample_rows 20, debug_logging off),
+    strict validation, secret keys never stored/returned.
+  - `client.py` — token handling, `SidecarError`/`SidecarUnavailable`, safe
+    error redaction, endpoints: health/providers/refresh/save_provider_key/
+    test_connection/plan_request (returns `/plan` result shapes even on error)/
+    plan_status/cancel_plan.
+  - `facts.py` — deterministic event-level facts (wait_edge + wait_overview,
+    variants/tail/slow, rework repeat/self-loop/loop, endings start/end/
+    unfinished, duration distribution/outliers, volume with date threshold,
+    segments with minimum group size, resources without names, data_quality);
+    `facts_digest`.
+  - `plan.py` — 7-chart catalog + eligibility ("hide when" rules) and
+    deterministic digit-free `build_rule_plan`.
+  - `redact.py` — sharing levels 1–3, case aliases, PII/free-text/identifier
+    detection, categories and sample rows, caps/truncation metadata,
+    `payload_size_bytes`.
+  - `schemas.py` — strict plan validation/sanitization (digits rejected, markup
+    stripped, unknown/ineligible ids dropped, `min_frequency` clamped, caps).
+  - `cache.py` — thread-safe bounded `PlanCache` and key helper (facts hash +
+    provider + model + sharing + prompt version).
+  - `jobs.py` — threaded job manager: `queued → running (step, trace) → done |
+    failed | cancelled`, exclusive per `(kind, analysis_id)`, immediate cancel
+    with cancel hook, bounded LRU (50).
+  - `service.py` — `AnalysisStore` (bounded LRU 24, stable `analysis_id`),
+    model payload builder (+ chart catalog/valid refs), redacted tool context,
+    plan runner (prompt `plan_v2`, agent tools, cache, one validation retry,
+    rule fallback, tokens/cost/latency/cached meta), Ask runner (prompt
+    `ask_v1`, answer validation/citations/refs, fallback), preview, jobs API.
+  - `fixes.py` — deterministic fix candidates (delimiter/role/exclude_column/
+    fill_activity/exclude_row/merge_activities) and optional AI enrichment
+    limited to rewriting `why`/confidence of existing candidate ids; model
+    prompt strips case ids/raw cells; rule-based fallback.
+  - `prompts/` — `plan_v1.txt`, `plan_v2.txt` (agentic plan), `ask_v1.txt`,
+    `fixes_v1.txt`, loaders/version constants (`PLAN_PROMPT_VERSION="v2"`,
+    `ASK_PROMPT_VERSION="v1"`, `FIXES_PROMPT_VERSION="v1"`).
+  - `ai/__init__.py` package marker.
+- **`api.py`** additions:
+  - Analysis responses include additive `analysis_id`; facts + sample rows are
+    stored in `_AI.store` for `/api/sample`, `/api/analyze`, `/api/import`,
+    history load, and cached-import rebuild (no re-discovery).
+  - Upload entries store `delimiter`, `header_line`, `columns` for fix
+    suggestions; `_row_options` includes cleaned `activity_aliases`;
+    `_clean_ai_fixes` sanitizes accepted suggestion metadata; import meta gains
+    `activity_aliases` and `ai_fixes`.
+  - New endpoints: `GET /api/ai/status`, `GET /api/ai/providers`,
+    `POST /api/ai/providers/refresh`, `GET/POST /api/ai/settings`,
+    `POST /api/ai/test`, `POST /api/ai/provider-key`, `POST /api/ai/preview`,
+    `POST /api/ai/plan`, `POST /api/ai/job`, `POST /api/ai/cancel`,
+    `POST /api/ai/suggest-fixes`, `POST /api/ai/ask`.
+  - `_origin_guard` before-request middleware returns JSON 403 for unexpected
+    `Origin`; `_ai_post_guard` requires JSON Content-Type on AI POSTs; blocking
+    sidecar calls run through `asyncio.to_thread` so `/api/health`/imports stay
+    responsive.
+- **`ingestion.py`**: `validate()`/`normalize()` accept `activity_aliases`
+  (dict or list forms, cleaned, no blank/token targets, single pass, never
+  mutates input df); base-validation cache key includes sorted alias items;
+  report adds `activity_aliases`/`activity_aliases_applied`; `ai/fixes.py` and
+  the import wizard reuse the existing `row_fixes`/`excluded_rows` paths.
+- **Frontend**:
+  - `components/Panel.jsx` shared Panel; `SettingsView.jsx` (AI toggle,
+    providers/connection state, API key, CLI OAuth commands, refresh, chat model
+    search with Tools badge, behaviour incl. infinite timeout default, sharing
+    levels/columns/warnings, provider statement, exact payload preview, test &
+    save, sidecar-down/unconfigured/saved-model-missing states).
+  - `components/AiInsightsPanel.jsx`, `AiJobProgress.jsx`, `PlanCharts.jsx`,
+    `AskPanel.jsx`, `aiFacts.js`, `chartCatalog.js` (mirrors backend chart ids),
+    `ProcessDiagram.jsx`/`processGraph.js` (presets apply once, manual changes
+    preserved, Reset to default, highlight refs → `n0…`/`e0…` elements using
+    selection/`hl-path` styles, centring), `App.jsx` (AI/Classic view persisted
+    in localStorage, ?view=settings preserving ?upload=, plan job polling/cancel/
+    retry, stale result cancellation, highlight→diagram/variant/case rows,
+    Ask panel, metadata & "AI-generated, check before acting" label).
+  - `components/ImportWizard.jsx` + `FixSuggestions.jsx`: per-step suggestion
+    cards, Accept/Dismiss/Accept all per type, Undo (aliases restore + revalidate),
+    first-100 invalid-rows notice, accepted metadata sent as `ai_fixes` + aliases,
+    manual wizard unchanged.
+  - `api.js`: AI provider/settings/test/key helpers plus plan/job/cancel/preview/
+    suggest-fixes/ask; `validateUpload`/`importUpload` carry `activityAliases`
+    and `aiFixes` in bodies/cache keys; `getAi*` exports.
+- **Other**: `scripts/dev.py` one-command launcher (Windows child tree kill,
+  shared token env); `.gitignore` adds `/data/`, `/ai-settings.json`,
+  `ai-service/node_modules/`; README rewritten with setup/AI/privacy/verification.
+- **Tests (total now 251 Python + 22 Bun)**:
+  - Phase 1: `test_ai_settings.py` (23), `test_ai_client.py` (24),
+    `test_ai_api.py` (17: guard/Origin/Content-Type, settings, status, test/key
+    proxy, no key echo), `test_ai_client_plan.py` (4).
+  - Phase 2: `test_ai_facts.py` (20), `test_ai_rule_plan.py` (12),
+    `test_ai_redaction.py`, `test_ai_validation.py`, `test_ai_cache.py` (64),
+    `test_ai_jobs.py` (16 incl. live trace).
+  - Phase 3–5: `test_ai_service.py` (26: rule/AI/fallback/retry/cache/cancel/
+    duplicate/status trace/preview levels/Ask validation/fallback/API slow-job
+    non-blocking/suggest-fixes endpoint), `test_ai_fixes.py` (15 incl. AI
+    enrichment-only constraints, INC-style blank fill, neighbour context, merge
+    aliases + undo, AI-off no calls, fallback), `test_ingestion_aliases.py` (9).
+  - All existing 21 ingestion tests still pass; `analysis_id` is additive.
+  - Verified against real sidecar with `deepseek/deepseek-flash`: connection test
+    OK in 2.2 s; real agentic sample plan via tools `get_variant`,
+    `compare_variants`, `submit_plan` in 15.6 s; Ask answered with citations +
+    diagram refs; Incident real plan valid in 22.3 s (payload 44,286 B); Insurance
+    real plan valid in 29.2 s (payload 43,245 B); INC0305 blank Activity gets
+    neighbour-based fill suggestion (row 2335, source file row 2336) with
+    before/after + neighbours. Session tables (`session_v2`, `session_message`,
+    `session_part`, `event`, `permission`) are empty after requests; the sidecar
+    DB retains schema/projects/KV and imported credentials (no raw keys exposed).
+
 *End of `allinfo.md`.*
