@@ -81,6 +81,7 @@ MAX_INVALID_ROWS = 100       # rows detailed in a validation report
 ORDERING_EXAMPLE_CASES = 5   # affected cases sampled for inspection
 ORDERING_EXAMPLE_EVENTS = 20  # events shown per sampled case
 MAX_CACHED_BASES = 2         # per upload; see _get_base_validation()
+MAX_ALIAS_NAME_LENGTH = 200  # max chars for an activity alias key/target
 
 
 def is_missing(value) -> bool:
@@ -629,6 +630,58 @@ def _parse_excluded_rows(excluded_rows, n: int) -> set:
     return out
 
 
+def _clean_alias_name(value) -> str:
+    """One activity alias key/target: stripped, or '' when blank, a
+    missing token, or over the length guard."""
+    if is_missing(value):
+        return ""
+    text = str(value).strip()
+    if not text or is_missing(text) or len(text) > MAX_ALIAS_NAME_LENGTH:
+        return ""
+    return text
+
+
+def _clean_activity_aliases(activity_aliases) -> dict:
+    """Normalize caller-supplied near-duplicate activity merges into a
+    clean ``{alias: canonical}`` dict.
+
+    Accepts a dict or a list/tuple of ``{"from": ..., "to": ...}``
+    dicts or 2-item pairs. Names are stripped; blank/missing-token
+    entries, no-ops (alias == canonical), over-long names and
+    malformed entries (or a non-mapping input) are dropped silently.
+    The canonical target is caller-supplied and need not occur in the
+    file -- ingestion never invents activity names."""
+    if isinstance(activity_aliases, dict):
+        pairs = list(activity_aliases.items())
+    elif isinstance(activity_aliases, (list, tuple)):
+        pairs = []
+        for item in activity_aliases:
+            if isinstance(item, dict):
+                if "from" in item and "to" in item:
+                    pairs.append((item.get("from"), item.get("to")))
+            elif isinstance(item, (list, tuple)) and len(item) == 2:
+                pairs.append((item[0], item[1]))
+    else:
+        return {}
+    cleaned = {}
+    for raw_alias, raw_canonical in pairs:
+        alias = _clean_alias_name(raw_alias)
+        canonical = _clean_alias_name(raw_canonical)
+        if not alias or not canonical or alias == canonical:
+            continue
+        cleaned[alias] = canonical
+    return cleaned
+
+
+def _apply_activity_aliases(values, aliases: dict):
+    """Map cleaned activity strings through ``aliases`` (single pass).
+    Missing values stay '' because cleaned alias keys/targets are
+    never blank."""
+    if not aliases:
+        return values
+    return np.array([aliases.get(v, v) for v in values], dtype=object)
+
+
 def _empty_ordering() -> dict:
     return {
         "out_of_order_events": 0,
@@ -646,16 +699,31 @@ def _empty_ordering() -> dict:
     }
 
 
-def _compute_base_validation(df: pd.DataFrame, mapping: dict) -> dict:
+def _compute_base_validation(df: pd.DataFrame, mapping: dict,
+                             activity_aliases=None) -> dict:
     """Everything expensive, computed once per (case, activity,
-    timestamp, cost) mapping: cleaned columns, factorized codes,
-    per-case chronological descents and the informational warnings.
-    Row fixes/exclusions are applied on top of this in validate()
-    without recomputing any of it."""
+    timestamp, cost, aliases) mapping: cleaned columns, factorized
+    codes, per-case chronological descents and the informational
+    warnings.
+
+    ``activity_aliases`` is the already-cleaned {alias: canonical}
+    dict. Present activity values are canonicalized before missing
+    checks, codes, counters, duplicates and ordering examples are
+    derived; blank/missing activities stay blank. ``source_activities``
+    counts unique cleaned activity values before alias merges;
+    ``activities``/``unique_activities`` count canonical names. Row
+    fixes/exclusions are applied on top of this in validate() without
+    recomputing any of it."""
     case_col, act_col, ts_col = mapping["case_id"], mapping["activity"], mapping["timestamp"]
     n = len(df)
     case_arr = _clean_str_series(df[case_col]).to_numpy(dtype=object)
-    act_arr = _clean_str_series(df[act_col]).to_numpy(dtype=object)
+    raw_act_arr = _clean_str_series(df[act_col]).to_numpy(dtype=object)
+    if activity_aliases:
+        source_activities = int(len(set(raw_act_arr.tolist()) - {""}))
+        act_arr = _apply_activity_aliases(raw_act_arr, activity_aliases)
+    else:
+        source_activities = None  # use the factorized original count below
+        act_arr = raw_act_arr
     ts_raw_arr = df[ts_col].astype(str).to_numpy(dtype=object)
     parsed_ts = _parse_timestamps(df[ts_col])
     ts_ns = parsed_ts.to_numpy().astype("int64")
@@ -666,11 +734,14 @@ def _compute_base_validation(df: pd.DataFrame, mapping: dict) -> dict:
 
     case_codes, case_uniques = pd.factorize(np.where(missing_case, None, case_arr), sort=False)
     act_codes, act_uniques = pd.factorize(np.where(missing_act, None, act_arr), sort=False)
+    if source_activities is None:
+        source_activities = int(len(act_uniques))
     base = {
         "n": n,
         "orig_pos": _orig_positions(df),
         "case_arr": case_arr,
         "act_arr": act_arr,
+        "raw_act_arr": raw_act_arr,
         "ts_raw_arr": ts_raw_arr,
         "ts_ns": ts_ns,
         "missing_case": missing_case,
@@ -682,7 +753,7 @@ def _compute_base_validation(df: pd.DataFrame, mapping: dict) -> dict:
         "case_code_by_value": {str(v): i for i, v in enumerate(case_uniques)},
         "act_code_by_value": {str(v): i for i, v in enumerate(act_uniques)},
         "source_cases": int(len(case_uniques)),
-        "source_activities": int(len(act_uniques)),
+        "source_activities": source_activities,
         "valid_case_counter": Counter(int(c) for c in case_codes[base_valid]),
         "valid_act_counter": Counter(int(c) for c in act_codes[base_valid]),
         # Chronological descents on the base-valid rows, in source order.
@@ -729,20 +800,27 @@ def _compute_base_validation(df: pd.DataFrame, mapping: dict) -> dict:
     return base
 
 
-def _get_base_validation(df: pd.DataFrame, mapping: dict, cache) -> dict:
+def _get_base_validation(df: pd.DataFrame, mapping: dict, cache,
+                         activity_aliases=None) -> dict:
     """Cached _compute_base_validation(). The cache lives on the upload
     (api.py), so changing one row fix/exclusion reuses the parsed
     timestamps, codes and ordering instead of reprocessing the file.
-    A different column mapping is a different key. Bounded (LRU)."""
+    A different column mapping or a different cleaned alias map is a
+    different key:
+    ``(case_id, activity, timestamp, cost, tuple(sorted(aliases.items())))``.
+    The sorted tuple makes identical alias maps order-independent.
+    Bounded (LRU)."""
+    aliases = _clean_activity_aliases(activity_aliases)
     key = (
         mapping.get("case_id"), mapping.get("activity"),
         mapping.get("timestamp"), mapping.get("cost"),
+        tuple(sorted(aliases.items())),
     )
     if cache is not None and key in cache:
         base = cache.pop(key)
         cache[key] = base  # mark most-recently used
         return base
-    base = _compute_base_validation(df, mapping)
+    base = _compute_base_validation(df, mapping, aliases)
     if cache is not None:
         cache[key] = base
         while len(cache) > MAX_CACHED_BASES:
@@ -782,12 +860,14 @@ def _ordering_examples(base: dict, eff_valid, fixes: dict, per_case: dict, first
 
 
 def validate(df: pd.DataFrame, mapping: dict, excluded=None, row_fixes=None,
-             excluded_rows=None, exclude_all_invalid=False, cache=None) -> dict:
+             excluded_rows=None, exclude_all_invalid=False, cache=None,
+             activity_aliases=None) -> dict:
     # Resolve mapped names against the actual headers (case/whitespace
     # tolerant) so validation always inspects the intended column --
     # e.g. Activity is read from the mapped 'Event' column only, never
     # from Resolver or any other column.
     mapping = _resolve_mapping(df, mapping or {})
+    aliases = _clean_activity_aliases(activity_aliases)
     errors, warnings = [], []
     excluded = [str(c) for c in (excluded or []) if str(c) in df.columns]
     stats = {
@@ -829,12 +909,17 @@ def validate(df: pd.DataFrame, mapping: dict, excluded=None, row_fixes=None,
         "preserved_custom_attributes": list(stats["unmapped_columns"]),
         "invalid_rows_total": 0,
         "invalid_rows_showing": 0,
+        "activity_aliases_applied": 0,
     })
 
     if not errors:
-        base = _get_base_validation(df, mapping, cache)
+        base = _get_base_validation(df, mapping, cache, aliases)
         n = base["n"]
-        fixes = _parse_row_fixes(row_fixes, n)
+        raw_fixes = _parse_row_fixes(row_fixes, n)
+        fixes = (
+            {idx: aliases.get(value, value) for idx, value in raw_fixes.items()}
+            if aliases else raw_fixes
+        )
         excluded_idx = _parse_excluded_rows(excluded_rows, n)
         # A user-supplied Activity can only repair a row whose sole
         # problems are the missing Activity; it never overwrites a
@@ -857,6 +942,22 @@ def validate(df: pd.DataFrame, mapping: dict, excluded=None, row_fixes=None,
         if excluded_idx:
             excluded_mask[sorted(excluded_idx)] = True
         unresolved = np.flatnonzero(~eff_valid & ~excluded_mask)
+
+        # Alias entries that actually merged at least one imported
+        # event (base-valid row still in effect, or a manual fix whose
+        # supplied value is an alias key).
+        aliases_applied = 0
+        if aliases:
+            matched = set()
+            raw_arr = base["raw_act_arr"]
+            for value in set(raw_arr[eff_valid].tolist()):
+                if value in aliases:
+                    matched.add(value)
+            for idx in fixable:
+                raw_fix = raw_fixes.get(idx)
+                if raw_fix in aliases:
+                    matched.add(raw_fix)
+            aliases_applied = len(matched)
 
         # Case/activity totals: adjust the cached counters by only the
         # rows whose validity changed, instead of rescanning the log.
@@ -1077,6 +1178,7 @@ def validate(df: pd.DataFrame, mapping: dict, excluded=None, row_fixes=None,
             "preserved_custom_attributes": preserved,
             "invalid_rows_total": int(len(unresolved)),
             "invalid_rows_showing": int(len(invalid_rows)),
+            "activity_aliases_applied": aliases_applied,
         })
 
     return {
@@ -1088,6 +1190,7 @@ def validate(df: pd.DataFrame, mapping: dict, excluded=None, row_fixes=None,
         "invalid_rows_total": int(stats["invalid_events"]),
         "invalid_rows_truncated": bool(stats["invalid_events"] > len(invalid_rows)),
         "ordering": ordering,
+        "activity_aliases": dict(aliases),
         "import_summary": {
             "total_source_rows": stats["total_source_rows"],
             "valid_events": stats["valid_events"],
@@ -1099,6 +1202,7 @@ def validate(df: pd.DataFrame, mapping: dict, excluded=None, row_fixes=None,
             "out_of_order_events": stats["out_of_order_events"],
             "affected_cases": stats["affected_cases"],
             "preserved_custom_attributes": stats["preserved_custom_attributes"],
+            "activity_aliases_applied": stats["activity_aliases_applied"],
         },
     }
 
@@ -1106,18 +1210,23 @@ def validate(df: pd.DataFrame, mapping: dict, excluded=None, row_fixes=None,
 # ------------------------------------------------------------ normalization
 
 def normalize(df: pd.DataFrame, mapping: dict, excluded=None, row_fixes=None,
-              excluded_rows=None, exclude_all_invalid=False) -> pd.DataFrame:
+              excluded_rows=None, exclude_all_invalid=False,
+              activity_aliases=None) -> pd.DataFrame:
     """Canonical XES columns, sorted by Case ID then Timestamp.
 
     Applies the user's row decisions (manual Activity fixes, explicit
     row exclusions) and keeps every remaining valid event exactly
-    once: the stable sort only reorders. The original uploaded frame
-    is never mutated. Each output row carries SOURCE_ROW_COLUMN, its
-    1-based data-row position in the source file. Rows that are still
-    invalid (api.py blocks import in that state, so this is only a
-    safety net for direct callers) and explicitly excluded rows are
-    the only ones omitted."""
+    once: the stable sort only reorders. Accepted near-duplicate
+    activity names (``activity_aliases``) are canonicalized in the
+    emitted concept:name after row fixes; blank activities stay blank
+    and are dropped as before. The original uploaded frame is never
+    mutated. Each output row carries SOURCE_ROW_COLUMN, its 1-based
+    data-row position in the source file. Rows that are still invalid
+    (api.py blocks import in that state, so this is only a safety net
+    for direct callers) and explicitly excluded rows are the only ones
+    omitted."""
     mapping = _resolve_mapping(df, mapping or {})
+    aliases = _clean_activity_aliases(activity_aliases)
     excluded = {str(c) for c in (excluded or [])}
     n = len(df)
     case_arr = _clean_str_series(df[mapping["case_id"]]).to_numpy(dtype=object)
@@ -1129,6 +1238,10 @@ def normalize(df: pd.DataFrame, mapping: dict, excluded=None, row_fixes=None,
     for idx, value in _parse_row_fixes(row_fixes, n).items():
         if act_arr[idx] == "" and case_arr[idx] != "" and not pd.isna(parsed_ts.iat[idx]):
             act_arr[idx] = value
+
+    # Apply aliases once across present values and repaired values
+    # alike, before validity/exclusion filtering ('' stays '').
+    act_arr = _apply_activity_aliases(act_arr, aliases)
 
     valid = (case_arr != "") & (act_arr != "") & parsed_ts.notna().to_numpy(dtype=bool)
     excluded_mask = np.zeros(n, dtype=bool)
