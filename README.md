@@ -160,7 +160,10 @@ and after preview, Accept/Dismiss; **Accept all** covers one type at a time and
 nothing is preselected. Accepted fixes use the existing `row_fixes` /
 `excluded_rows` / `excluded_columns` paths; server validation remains
 authority, and accepted suggestions are recorded in `import.ai_fixes` with
-model metadata.
+`ai_suggested`, `source` (`ai` or `rule_based`) and model metadata.
+Entering a wizard step auto-loads **rule-based** candidates without calling a
+model unless auto-generate is on; the explicit **Refresh suggestions** button
+requests AI enrichment even when auto-generate is off.
 
 - Preview: delimiter suggestion from the **header line only**.
 - Mapping: role suggestions (column must exist; never case-id/timestamp roles)

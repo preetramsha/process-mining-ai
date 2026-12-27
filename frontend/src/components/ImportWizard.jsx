@@ -279,7 +279,6 @@ export default function ImportWizard({ open, initialFile, onClose, onImported })
     error: null,
   })
   const [dismissedByKey, setDismissedByKey] = useState({})
-  const [suggestTick, setSuggestTick] = useState(0)
   const suggestionCache = useRef(new Map())
   const suggestionSeq = useRef(0)
   const currentSuggestKey = useRef(null)
@@ -411,7 +410,8 @@ export default function ImportWizard({ open, initialFile, onClose, onImported })
     let cancelled = false
     const timer = setTimeout(async () => {
       try {
-        const data = await suggestAiFixes(payload)
+        // Automatic step-entry fetch: rule-based unless auto-generate is on.
+        const data = await suggestAiFixes({ ...payload, auto: true })
         cacheSuggestion(suggestionCache.current, key, data)
         if (cancelled || suggestionSeq.current !== seq) return
         setSuggestionsState({ key, step, status: 'ready', data, error: null })
@@ -444,7 +444,6 @@ export default function ImportWizard({ open, initialFile, onClose, onImported })
     excludeAllInvalid,
     activityAliases,
     hasReport,
-    suggestTick,
   ])
 
   if (!open) return null
@@ -1111,13 +1110,32 @@ export default function ImportWizard({ open, initialFile, onClose, onImported })
     }))
   }
 
-  function refreshSuggestions() {
-    const key = liveSuggestKey || currentSuggestKey.current
-    if (key) {
-      suggestionCache.current.delete(key)
-      setDismissedByKey((prev) => (prev[key] ? { ...prev, [key]: {} } : prev))
+  async function refreshSuggestions() {
+    const key = liveSuggestKey
+    const payload = liveSuggestPayload
+    if (!key || !payload) return
+    suggestionCache.current.delete(key)
+    setDismissedByKey((prev) => (prev[key] ? { ...prev, [key]: {} } : prev))
+    const seq = ++suggestionSeq.current
+    const forStep = step
+    setSuggestionsState({ key, step: forStep, status: 'loading', data: null, error: null })
+    try {
+      // Explicit user action: AI enrichment is allowed even when
+      // auto-generate is off.
+      const data = await suggestAiFixes({ ...payload, auto: false })
+      cacheSuggestion(suggestionCache.current, key, data)
+      if (suggestionSeq.current !== seq) return
+      setSuggestionsState({ key, step: forStep, status: 'ready', data, error: null })
+    } catch (e) {
+      if (suggestionSeq.current !== seq) return
+      setSuggestionsState({
+        key,
+        step: forStep,
+        status: 'error',
+        data: null,
+        error: e?.message || 'Suggestions request failed',
+      })
     }
-    setSuggestTick((t) => t + 1)
   }
 
   function buildAiFixes() {
@@ -1133,7 +1151,17 @@ export default function ImportWizard({ open, initialFile, onClose, onImported })
         if (typeof s.confidence === 'number' && Number.isFinite(s.confidence)) {
           fix.confidence = s.confidence
         }
-        if (typeof meta.model === 'string' && meta.model.trim()) fix.model = meta.model
+        const source =
+          meta.source === 'ai' || meta.source === 'rule_based'
+            ? meta.source
+            : meta.model
+              ? 'ai'
+              : 'rule_based'
+        fix.source = source
+        fix.ai_suggested = source === 'ai'
+        if (source === 'ai' && typeof meta.model === 'string' && meta.model.trim()) {
+          fix.model = meta.model
+        }
         if (typeof meta.provider_id === 'string' && meta.provider_id.trim()) {
           fix.provider_id = meta.provider_id
         }

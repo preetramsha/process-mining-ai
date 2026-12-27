@@ -304,6 +304,24 @@ class ReviewSuggestionTest(unittest.TestCase):
         self.assertFalse([s for s in result["suggestions"] if s["type"] == "merge_activities"])
 
 
+class ScriptedPlanHandler:
+    """Minimal fake sidecar handler returning a valid fix-enrichment response."""
+
+    def __init__(self):
+        self.plan_calls = []
+
+    def __call__(self, call):
+        if call.method == "POST" and call.path == "/plan":
+            self.plan_calls.append(call.body)
+            return 200, {
+                "ok": True,
+                "text": json.dumps({"suggestions": []}),
+                "tokens": {"input": 1, "output": 1},
+                "cost_usd": 0,
+            }
+        return 404, {"error": "Not found"}
+
+
 class FixAiEnrichmentTest(unittest.TestCase):
     def _settings(self, url=None):
         settings = {"enabled": True, "provider_id": "fake", "model_id": "model",
@@ -411,6 +429,40 @@ class FixAiEnrichmentTest(unittest.TestCase):
         self.assertEqual(result["meta"]["source"], "rule_based")
         self.assertEqual(result["meta"]["fallback_reason"], "AI is off")
         self.assertTrue(any(s["type"] == "fill_activity" for s in result["suggestions"]))
+
+    def test_auto_fetch_never_calls_model_unless_auto_generate_on(self):
+        df = _review_df()
+        report = validate(df, MAPPING)
+        handler = ScriptedPlanHandler()
+        token = "tok-auto"
+        with FakeSidecar(token=token, handler=handler) as sidecar:
+            with mock.patch.dict(os.environ, {
+                "AI_SIDECAR_URL": sidecar.base_url,
+                "AI_SIDECAR_TOKEN": token,
+            }):
+                auto_off = dict(self._settings(), auto_generate=False)
+                result = ai_fixes.suggest_fixes(
+                    df=df, report=report, mapping=dict(MAPPING), columns=[],
+                    settings=auto_off, auto=True,
+                )
+                self.assertEqual(result["meta"]["source"], "rule_based")
+                self.assertEqual(result["meta"]["fallback_reason"], "Auto-generation is off")
+                self.assertEqual(sidecar.requests, [])
+                # Explicit refresh (auto=False) may call the model.
+                explicit = ai_fixes.suggest_fixes(
+                    df=df, report=report, mapping=dict(MAPPING), columns=[],
+                    settings=auto_off, auto=False,
+                )
+                self.assertEqual(explicit["meta"]["source"], "ai")
+                self.assertEqual(len(handler.plan_calls), 1)
+                # With auto_generate on, the automatic fetch may call the model.
+                auto_on = dict(self._settings(), auto_generate=True)
+                auto_result = ai_fixes.suggest_fixes(
+                    df=df, report=report, mapping=dict(MAPPING), columns=[],
+                    settings=auto_on, auto=True,
+                )
+                self.assertEqual(auto_result["meta"]["source"], "ai")
+                self.assertEqual(len(handler.plan_calls), 2)
 
     def test_sidecar_failure_falls_back(self):
         df = _review_df()

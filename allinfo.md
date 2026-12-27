@@ -1309,7 +1309,11 @@ React (:5173)  →  api.py (:8080)  →  ai-service (127.0.0.1:8091, Bun)  →  
   - `fixes.py` — deterministic fix candidates (delimiter/role/exclude_column/
     fill_activity/exclude_row/merge_activities) and optional AI enrichment
     limited to rewriting `why`/confidence of existing candidate ids; model
-    prompt strips case ids/raw cells; rule-based fallback.
+    prompt strips case ids/raw cells; rule-based fallback. `auto=True`
+    (wizard step auto-fetch) skips the model unless `auto_generate` is on;
+    explicit Refresh sends `auto=False`. Accepted metadata records
+    `ai_suggested`, `source` (`ai`/`rule_based`), `model`/`provider_id`/
+    `model_id`; API response includes `upload_id`.
   - `prompts/` — `plan_v1.txt`, `plan_v2.txt` (agentic plan), `ask_v1.txt`,
     `fixes_v1.txt`, loaders/version constants (`PLAN_PROMPT_VERSION="v2"`,
     `ASK_PROMPT_VERSION="v1"`, `FIXES_PROMPT_VERSION="v1"`).
@@ -1360,18 +1364,20 @@ React (:5173)  →  api.py (:8080)  →  ai-service (127.0.0.1:8091, Bun)  →  
 - **Other**: `scripts/dev.py` one-command launcher (Windows child tree kill,
   shared token env); `.gitignore` adds `/data/`, `/ai-settings.json`,
   `ai-service/node_modules/`; README rewritten with setup/AI/privacy/verification.
-- **Tests (total now 251 Python + 22 Bun)**:
+- **Tests (total now 255 Python + 22 Bun)**:
   - Phase 1: `test_ai_settings.py` (23), `test_ai_client.py` (24),
     `test_ai_api.py` (17: guard/Origin/Content-Type, settings, status, test/key
     proxy, no key echo), `test_ai_client_plan.py` (4).
   - Phase 2: `test_ai_facts.py` (20), `test_ai_rule_plan.py` (12),
     `test_ai_redaction.py`, `test_ai_validation.py`, `test_ai_cache.py` (64),
     `test_ai_jobs.py` (16 incl. live trace).
-  - Phase 3–5: `test_ai_service.py` (26: rule/AI/fallback/retry/cache/cancel/
-    duplicate/status trace/preview levels/Ask validation/fallback/API slow-job
-    non-blocking/suggest-fixes endpoint), `test_ai_fixes.py` (15 incl. AI
-    enrichment-only constraints, INC-style blank fill, neighbour context, merge
-    aliases + undo, AI-off no calls, fallback), `test_ingestion_aliases.py` (9).
+  - Phase 3–5: `test_ai_service.py` (29: rule/AI/fallback/retry/cache/cancel/
+    duplicate/status trace/preview levels + resource blocking + injection
+    handling/Ask validation/fallback/API slow-job non-blocking/suggest-fixes
+    endpoint + accepted metadata source), `test_ai_fixes.py` (16 incl. AI
+    enrichment-only constraints, auto-fetch vs auto_generate gating, INC-style
+    blank fill, neighbour context, merge aliases + undo, AI-off no calls,
+    fallback), `test_ingestion_aliases.py` (9).
   - All existing 21 ingestion tests still pass; `analysis_id` is additive.
   - Verified against real sidecar with `deepseek/deepseek-flash`: connection test
     OK in 2.2 s; real agentic sample plan via tools `get_variant`,

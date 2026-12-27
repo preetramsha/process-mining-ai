@@ -452,11 +452,17 @@ export default function FixSuggestionsPanel({
     return null
   }
 
+  const ruleReason = meta?.source === 'rule_based' ? meta?.fallback_reason ?? '' : ''
+  const localOnlyReason = [
+    'AI is off',
+    'Auto-generation is off',
+    'No provider or model selected',
+  ].includes(ruleReason)
   const sourceLabel =
     meta?.source === 'ai'
       ? `AI${meta.model ? ` · ${meta.model}` : meta.model_id ? ` · ${meta.model_id}` : ''}`
       : meta?.source === 'rule_based'
-        ? 'Rule-based fallback'
+        ? 'Rule-based'
         : null
 
   return (
@@ -474,9 +480,11 @@ export default function FixSuggestionsPanel({
               {sourceLabel}
             </span>
           )}
-          {meta?.source === 'rule_based' && meta?.fallback_reason && (
+          {ruleReason && (
             <span className="text-[11px] text-muted">
-              AI unavailable: {meta.fallback_reason}
+              {localOnlyReason
+                ? `Local suggestions (${ruleReason}) — use Refresh suggestions to ask AI`
+                : `AI unavailable: ${ruleReason}`}
             </span>
           )}
         </div>

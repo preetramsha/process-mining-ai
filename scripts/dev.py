@@ -38,7 +38,9 @@ def ensure_token() -> str:
         existing = TOKEN_FILE.read_text(encoding="utf-8").strip()
         if existing:
             return existing
-        raise
+        # Repair an empty/corrupt token file written by an interrupted run.
+        TOKEN_FILE.write_text(token, encoding="utf-8")
+        return token
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(token)
     return token

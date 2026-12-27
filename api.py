@@ -576,7 +576,7 @@ _AI_FIX_TYPES = {
 }
 _AI_FIX_TEXT_FIELDS = {
     "title", "reason", "column", "from", "to", "delimiter", "role",
-    "activity", "model", "provider_id",
+    "activity", "model", "provider_id", "model_id",
 }
 
 
@@ -591,7 +591,21 @@ def _clean_ai_fixes(value) -> list:
         kind = str(item.get("type") or "").strip()
         if kind not in _AI_FIX_TYPES:
             continue
-        entry = {"type": kind, "ai_suggested": True}
+        model_name = item.get("model")
+        model_present = isinstance(model_name, str) and bool(model_name.strip())
+        raw_flag = item.get("ai_suggested")
+        if isinstance(raw_flag, bool):
+            is_ai = raw_flag
+        else:
+            is_ai = model_present or item.get("source") == "ai"
+        source = item.get("source")
+        if source not in ("ai", "rule_based"):
+            source = "ai" if is_ai else "rule_based"
+        entry = {
+            "type": kind,
+            "ai_suggested": bool(is_ai) if source != "rule_based" else False,
+            "source": source,
+        }
         for key in _AI_FIX_TEXT_FIELDS:
             raw = item.get(key)
             if isinstance(raw, str) and raw.strip():
@@ -1115,9 +1129,12 @@ async def ai_suggest_fixes(request):
                 header_line=entry.get("header_line"),
                 columns=entry.get("columns"),
                 settings=settings,
+                auto=bool(body.get("auto")),
             )
 
         result = await asyncio.to_thread(_compute)
+        if isinstance(result, dict):
+            result["upload_id"] = body.get("upload_id")
         return jsonify(result)
     except Exception as exc:  # noqa: BLE001
         return jsonify({"error": str(exc)})

@@ -644,7 +644,12 @@ def _parse_enrichment(data) -> dict | None:
     return enrich
 
 
-def _ai_enrich_candidates(candidates: list[dict], settings: dict, sidecar_call=None) -> tuple[list[dict], dict]:
+def _ai_enrich_candidates(
+    candidates: list[dict],
+    settings: dict,
+    sidecar_call=None,
+    auto: bool = False,
+) -> tuple[list[dict], dict]:
     """Optionally ask the model to refine why/confidence for existing candidates."""
     provider_id = str(settings.get("provider_id") or "").strip()
     model_id = str(settings.get("model_id") or "").strip()
@@ -663,6 +668,12 @@ def _ai_enrich_candidates(candidates: list[dict], settings: dict, sidecar_call=N
         return candidates, meta
     if not provider_id or not model_id:
         meta["fallback_reason"] = "No provider or model selected"
+        return candidates, meta
+    if auto and not settings.get("auto_generate"):
+        # Never call the model automatically unless auto-generate is on.
+        # Deterministic candidates are still returned; the explicit
+        # "Refresh suggestions" button sends auto=false.
+        meta["fallback_reason"] = "Auto-generation is off"
         return candidates, meta
     if not candidates:
         meta["fallback_reason"] = "No candidates to review"
@@ -770,8 +781,14 @@ def suggest_fixes(
     columns: list[dict] | None = None,
     settings: dict | None = None,
     sidecar_call=None,
+    auto: bool = False,
 ) -> dict:
-    """Return deterministic fix candidates optionally enriched by the model."""
+    """Return deterministic fix candidates optionally enriched by the model.
+
+    ``auto=True`` marks the automatic step-entry fetch: the model is only
+    called when AI is enabled AND auto-generate is on. Explicit refreshes pass
+    ``auto=False``.
+    """
     settings = settings if isinstance(settings, dict) else ai_settings.load_settings()
     mapping = mapping if isinstance(mapping, dict) else {}
     options = options if isinstance(options, dict) else {}
@@ -791,7 +808,9 @@ def suggest_fixes(
     suggestions.extend(_suggest_exclude_columns(df, mapping, excluded_set, affected_rows))
     suggestions.extend(_suggest_review(df, report, mapping, options))
 
-    suggestions, meta = _ai_enrich_candidates(suggestions, settings, sidecar_call=sidecar_call)
+    suggestions, meta = _ai_enrich_candidates(
+        suggestions, settings, sidecar_call=sidecar_call, auto=auto
+    )
     meta.update({
         "reviewed_invalid_rows": len((report or {}).get("invalid_rows") or []),
         "invalid_rows_total": int((report or {}).get("invalid_rows_total") or 0),

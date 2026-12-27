@@ -400,10 +400,18 @@ def _cancel_sidecar_request(request_id: str | None) -> None:
         return
 
     def _do_cancel():
-        try:
-            ai_client.cancel_plan(request_id, timeout=5.0)
-        except Exception:  # noqa: BLE001 - best effort
-            pass
+        # Retry briefly: a cancel can race with the sidecar registering the
+        # /plan request (an early cancel returns cancelled:false). If the plan
+        # already finished, later attempts are harmless no-ops.
+        for attempt in range(4):
+            try:
+                result = ai_client.cancel_plan(request_id, timeout=5.0)
+                if isinstance(result, dict) and result.get("cancelled"):
+                    return
+            except Exception:  # noqa: BLE001 - best effort
+                pass
+            if attempt < 3:
+                time.sleep(0.25)
 
     threading.Thread(target=_do_cancel, name="ai-cancel", daemon=True).start()
 
