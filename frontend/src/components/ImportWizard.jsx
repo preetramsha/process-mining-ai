@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import { AlertTriangle, RefreshCw, Upload, X } from 'lucide-react'
-import { importUpload, previewUpload, validateUpload } from '../api'
+import { importUpload, previewUpload, suggestAiFixes, validateUpload } from '../api'
+import FixSuggestionsPanel from './FixSuggestions'
 
 const STEPS = ['Upload', 'Preview', 'Mapping', 'Review and import']
 
@@ -29,6 +30,129 @@ const REASON_LABELS = {
   missing_activity: 'Missing activity',
   missing_case_id: 'Missing Case ID',
   invalid_timestamp: 'Invalid timestamp',
+}
+
+const ROLE_LABELS = Object.fromEntries(
+  [...REQUIRED, ...OPTIONAL].map(({ role, label }) => [role, label]),
+)
+const REQUIRED_ROLES = new Set(REQUIRED.map(({ role }) => role))
+
+const SUGGESTION_TYPES_BY_STEP = {
+  1: new Set(['delimiter']),
+  2: new Set(['role', 'exclude_column']),
+  3: new Set(['fill_activity', 'exclude_row', 'merge_activities']),
+}
+
+function orderedMapping(map) {
+  const out = {}
+  for (const { role } of [...REQUIRED, ...OPTIONAL]) {
+    if (map?.[role]) out[role] = map[role]
+  }
+  return out
+}
+
+function rowFixListOf(fixes) {
+  return Object.entries(fixes ?? {})
+    .map(([rowIndex, activity]) => ({ row_index: Number(rowIndex), activity }))
+    .sort((a, b) => a.row_index - b.row_index)
+}
+
+function computeExcludedColumns(columns, mapping, customAction) {
+  const mapped = new Set(Object.values(mapping ?? {}).filter(Boolean))
+  return (columns ?? [])
+    .filter((c) => !mapped.has(c.name) && customAction?.[c.name] === 'exclude')
+    .map((c) => c.name)
+}
+
+function sortedAliases(aliases) {
+  return Object.fromEntries(
+    Object.entries(aliases ?? {}).sort(([a], [b]) => a.localeCompare(b)),
+  )
+}
+
+function cleanAliasMap(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {}
+  const out = {}
+  for (const [from, to] of Object.entries(value)) {
+    if (
+      typeof from === 'string' &&
+      from.trim() !== '' &&
+      typeof to === 'string' &&
+      to.trim() !== '' &&
+      from !== to
+    ) {
+      out[from] = to
+    }
+  }
+  return out
+}
+
+function suggestionActivity(suggestion) {
+  return typeof suggestion?.activity === 'string' ? suggestion.activity.trim() : ''
+}
+
+function suggestionId(suggestion) {
+  return (
+    suggestion?.id ??
+    `${suggestion?.type ?? 'suggestion'}:${suggestion?.column ?? ''}:${
+      suggestion?.row_index ?? ''
+    }:${suggestion?.role ?? suggestion?.delimiter ?? suggestion?.to ?? ''}`
+  )
+}
+
+function buildSuggestPayload(
+  activeStep,
+  {
+    preview,
+    mapping,
+    customAction,
+    delimiterChoice,
+    excludedRows,
+    rowFixes,
+    excludeAllInvalid,
+    activityAliases,
+  },
+) {
+  if (!preview?.upload_id) return null
+  const columns = preview.columns ?? []
+  const base = {
+    upload_id: preview.upload_id,
+    mapping: {},
+    excluded_columns: [],
+    excluded_rows: [],
+    row_fixes: [],
+    exclude_all_invalid: false,
+    activity_aliases: {},
+  }
+  if (activeStep === 1) {
+    const effective =
+      preview.delimiter || (delimiterChoice && delimiterChoice !== 'auto' ? delimiterChoice : '')
+    return effective ? { ...base, current_delimiter: effective } : base
+  }
+  const cleanMap = orderedMapping(mapping)
+  const excluded = computeExcludedColumns(columns, mapping, customAction)
+  if (activeStep === 2) {
+    return { ...base, mapping: cleanMap, excluded_columns: excluded }
+  }
+  return {
+    ...base,
+    mapping: cleanMap,
+    excluded_columns: excluded,
+    excluded_rows: [...new Set(excludedRows)].sort((a, b) => a - b),
+    row_fixes: rowFixListOf(rowFixes),
+    exclude_all_invalid: Boolean(excludeAllInvalid),
+    activity_aliases: sortedAliases(activityAliases),
+  }
+}
+
+function suggestionRequestKey(activeStep, uploadId, payload) {
+  return `${activeStep}:${uploadId}:${JSON.stringify(payload)}`
+}
+
+function cacheSuggestion(cache, key, data) {
+  cache.delete(key)
+  cache.set(key, data)
+  while (cache.size > 60) cache.delete(cache.keys().next().value)
 }
 
 // One unresolved invalid source row, with its original values and the
@@ -140,10 +264,28 @@ export default function ImportWizard({ open, initialFile, onClose, onImported })
   const [excludedRows, setExcludedRows] = useState([])
   const [rowFixes, setRowFixes] = useState({})
   const [excludeAllInvalid, setExcludeAllInvalid] = useState(false)
+  // Accepted activity merges: { [alias]: canonicalActivity }. Applied only
+  // by the backend on validation/normalization; the upload itself is untouched.
+  const [activityAliases, setActivityAliases] = useState({})
+  // Accepted fix suggestions (metadata for import + undo snapshots).
+  const [acceptedSuggestions, setAcceptedSuggestions] = useState([])
   const [showOrdering, setShowOrdering] = useState(false)
+  // Fix suggestions for the active step; cached per request payload.
+  const [suggestionsState, setSuggestionsState] = useState({
+    key: null,
+    step: null,
+    status: 'idle',
+    data: null,
+    error: null,
+  })
+  const [dismissedByKey, setDismissedByKey] = useState({})
+  const [suggestTick, setSuggestTick] = useState(0)
+  const suggestionCache = useRef(new Map())
+  const suggestionSeq = useRef(0)
+  const currentSuggestKey = useRef(null)
   const startedFor = useRef(null)
 
-  async function startPreview(selected, { delimiter } = {}) {
+  async function startPreview(selected, { delimiter, acceptedRecord = null } = {}) {
     if (!selected) return
     setError(null)
     setReport(null)
@@ -152,7 +294,13 @@ export default function ImportWizard({ open, initialFile, onClose, onImported })
     setExcludedRows([])
     setRowFixes({})
     setExcludeAllInvalid(false)
+    setActivityAliases({})
     setShowOrdering(false)
+    setAcceptedSuggestions(acceptedRecord ? [acceptedRecord] : [])
+    setDismissedByKey({})
+    suggestionSeq.current += 1
+    currentSuggestKey.current = null
+    setSuggestionsState({ key: null, step: null, status: 'idle', data: null, error: null })
     setFile(selected)
     setBusy(true)
     setProgress(0)
@@ -211,12 +359,93 @@ export default function ImportWizard({ open, initialFile, onClose, onImported })
       setExcludedRows([])
       setRowFixes({})
       setExcludeAllInvalid(false)
+      setActivityAliases({})
+      setAcceptedSuggestions([])
       setShowOrdering(false)
       setAckWarnings(false)
       setDelimiterChoice('auto')
+      setSuggestionsState({ key: null, step: null, status: 'idle', data: null, error: null })
+      setDismissedByKey({})
+      setSuggestTick(0)
+      suggestionCache.current.clear()
+      suggestionSeq.current += 1
+      currentSuggestKey.current = null
       startedFor.current = null
     }
   }, [open])
+
+  const hasReport = Boolean(report)
+
+  // Fetch fix suggestions for the active step. Requests are cached by their
+  // full state payload so stepping back and forth does not re-query the
+  // model; a sequence token discards stale responses after state changes.
+  useEffect(() => {
+    if (!open || !preview || busy) return undefined
+    if (![1, 2, 3].includes(step)) return undefined
+    if (step === 3 && !report) return undefined
+    const payload = buildSuggestPayload(step, {
+      preview,
+      mapping,
+      customAction,
+      delimiterChoice,
+      excludedRows,
+      rowFixes,
+      excludeAllInvalid,
+      activityAliases,
+    })
+    if (!payload) return undefined
+    const key = suggestionRequestKey(step, preview.upload_id, payload)
+    currentSuggestKey.current = key
+    const cached = suggestionCache.current.get(key)
+    if (cached) {
+      suggestionSeq.current += 1
+      setSuggestionsState((prev) =>
+        prev.key === key && prev.status === 'ready' && prev.data === cached
+          ? prev
+          : { key, step, status: 'ready', data: cached, error: null },
+      )
+      return undefined
+    }
+    const seq = ++suggestionSeq.current
+    setSuggestionsState({ key, step, status: 'loading', data: null, error: null })
+    let cancelled = false
+    const timer = setTimeout(async () => {
+      try {
+        const data = await suggestAiFixes(payload)
+        cacheSuggestion(suggestionCache.current, key, data)
+        if (cancelled || suggestionSeq.current !== seq) return
+        setSuggestionsState({ key, step, status: 'ready', data, error: null })
+      } catch (e) {
+        if (cancelled || suggestionSeq.current !== seq) return
+        setSuggestionsState({
+          key,
+          step,
+          status: 'error',
+          data: null,
+          error: e?.message || 'Suggestions request failed',
+        })
+      }
+    }, 200)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    open,
+    busy,
+    step,
+    preview,
+    delimiterChoice,
+    mapping,
+    customAction,
+    excludedRows,
+    rowFixes,
+    excludeAllInvalid,
+    activityAliases,
+    hasReport,
+    suggestTick,
+  ])
 
   if (!open) return null
 
@@ -263,40 +492,310 @@ export default function ImportWizard({ open, initialFile, onClose, onImported })
 
   function setRole(role, value) {
     setMapping((m) => ({ ...m, [role]: value }))
+    setAcceptedSuggestions((prev) =>
+      prev.filter((record) => {
+        const s = record.suggestion
+        if (record.type === 'role' && s.role === role && s.column !== value) return false
+        if (record.type === 'exclude_column' && s.column === value) return false
+        return true
+      }),
+    )
+  }
+
+  function setColumnAction(column, value) {
+    setCustomAction((a) => ({ ...a, [column]: value }))
+    setAcceptedSuggestions((prev) =>
+      prev.filter(
+        (record) => !(record.type === 'exclude_column' && record.suggestion.column === column),
+      ),
+    )
   }
 
   function cleanMapping() {
-    return Object.fromEntries(Object.entries(mapping).filter(([, v]) => v))
+    return orderedMapping(mapping)
   }
 
   function rowFixList(fixes) {
-    return Object.entries(fixes).map(([rowIndex, activity]) => ({
-      row_index: Number(rowIndex),
-      activity,
+    return rowFixListOf(fixes)
+  }
+
+  function evaluateSuggestion(s) {
+    if (!s || typeof s !== 'object') return { visible: false }
+
+    if (s.type === 'delimiter') {
+      const target = s.delimiter
+      const current = preview?.delimiter || (delimiterChoice !== 'auto' ? delimiterChoice : null)
+      if (!target) return { visible: false }
+      if (target === current || delimiterChoice === target) return { visible: false }
+      return {
+        visible: true,
+        canApply: Boolean(file),
+        reason: file ? null : 'No file is available to re-parse.',
+        currentDelimiter: current,
+      }
+    }
+
+    if (s.type === 'role') {
+      if (!ROLE_LABELS[s.role]) return { visible: false }
+      if (typeof s.column !== 'string' || !columns.some((c) => c.name === s.column)) {
+        return {
+          visible: true,
+          canApply: false,
+          reason: `Column “${s.column ?? ''}” is not present in this upload.`,
+        }
+      }
+      if ((mapping[s.role] ?? '') === s.column) return { visible: false }
+      const currentMapped = mapping[s.role] || null
+      const otherRoles = Object.entries(mapping)
+        .filter(([r, v]) => r !== s.role && v === s.column)
+        .map(([r]) => r)
+      const notes = [
+        currentMapped
+          ? `${ROLE_LABELS[s.role]} is currently mapped to “${currentMapped}” — accepting replaces it.`
+          : `${ROLE_LABELS[s.role]} is currently not mapped.`,
+      ]
+      if (otherRoles.length) {
+        notes.push(
+          `Column “${s.column}” is currently mapped to ${otherRoles
+            .map((r) => ROLE_LABELS[r] ?? r)
+            .join(', ')} — accepting moves it.`,
+        )
+      }
+      return { visible: true, canApply: true, reason: null, note: notes.join(' ') }
+    }
+
+    if (s.type === 'exclude_column') {
+      const col = s.column
+      if (typeof col !== 'string' || !columns.some((c) => c.name === col)) {
+        return {
+          visible: true,
+          canApply: false,
+          reason: `Column “${col ?? ''}” is not present in this upload.`,
+        }
+      }
+      if (excludedNames.includes(col)) return { visible: false }
+      const mappedRoles = Object.entries(mapping)
+        .filter(([, v]) => v === col)
+        .map(([r]) => r)
+      const requiredRole = mappedRoles.find((r) => REQUIRED_ROLES.has(r))
+      if (requiredRole) {
+        return {
+          visible: true,
+          canApply: false,
+          reason: `Column “${col}” is mapped to required field ${ROLE_LABELS[requiredRole]}. Unmap it before excluding.`,
+          note: null,
+        }
+      }
+      return {
+        visible: true,
+        canApply: true,
+        reason: null,
+        note: mappedRoles.length
+          ? `Currently mapped to ${mappedRoles
+              .map((r) => ROLE_LABELS[r] ?? r)
+              .join(', ')} — accepting unmaps it and excludes the column.`
+          : 'Currently kept as a custom attribute — accepting excludes it from import.',
+      }
+    }
+
+    if (s.type === 'fill_activity') {
+      const rowIndex = s.row_index
+      const activity = suggestionActivity(s)
+      if (!activity) return { visible: false }
+      if (Object.prototype.hasOwnProperty.call(rowFixes, rowIndex)) return { visible: false }
+      if (excludedRows.includes(rowIndex) || excludeAllInvalid) return { visible: false }
+      const row = (report?.invalid_rows ?? []).find((r) => r.row_index === rowIndex)
+      if (!row || !row.fixable_activity) return { visible: false }
+      return { visible: true, canApply: true, reason: null, note: null }
+    }
+
+    if (s.type === 'exclude_row') {
+      const rowIndex = s.row_index
+      if (excludedRows.includes(rowIndex) || excludeAllInvalid) return { visible: false }
+      const row = (report?.invalid_rows ?? []).find((r) => r.row_index === rowIndex)
+      if (!row) return { visible: false }
+      return { visible: true, canApply: true, reason: null, note: null }
+    }
+
+    if (s.type === 'merge_activities') {
+      const aliases = cleanAliasMap(s.aliases)
+      const entries = Object.entries(aliases)
+      if (!entries.length) return { visible: false }
+      if (entries.every(([from, to]) => activityAliases[from] === to)) return { visible: false }
+      const conflict = entries.find(
+        ([from, to]) =>
+          Object.prototype.hasOwnProperty.call(activityAliases, from) &&
+          activityAliases[from] !== to,
+      )
+      if (conflict) {
+        const [from, to] = conflict
+        return {
+          visible: true,
+          canApply: false,
+          reason: `Alias “${from}” is already merged into “${activityAliases[from]}”, not “${to}”. Undo that merge first.`,
+          note: null,
+        }
+      }
+      return { visible: true, canApply: true, reason: null, note: null }
+    }
+
+    return { visible: false }
+  }
+
+  function isAcceptedStillApplied(record) {
+    const s = record?.suggestion
+    if (!s) return false
+    if (s.type === 'delimiter') {
+      return (
+        delimiterChoice === s.delimiter &&
+        (!preview?.delimiter || preview.delimiter === s.delimiter)
+      )
+    }
+    if (s.type === 'role') return (mapping[s.role] ?? '') === s.column
+    if (s.type === 'exclude_column') {
+      return (
+        customAction?.[s.column] === 'exclude' && !Object.values(mapping).includes(s.column)
+      )
+    }
+    if (s.type === 'fill_activity') {
+      const appliedActivity = record.applied?.activity ?? suggestionActivity(s)
+      return (
+        Object.prototype.hasOwnProperty.call(rowFixes, s.row_index) &&
+        rowFixes[s.row_index] === appliedActivity
+      )
+    }
+    if (s.type === 'exclude_row') return excludedRows.includes(s.row_index)
+    if (s.type === 'merge_activities') {
+      const entries = Object.entries(cleanAliasMap(s.aliases))
+      return (
+        entries.length > 0 && entries.every(([from, to]) => activityAliases[from] === to)
+      )
+    }
+    return false
+  }
+
+  const activeAcceptedSuggestions = acceptedSuggestions.filter((record) =>
+    isAcceptedStillApplied(record),
+  )
+  const activeMergeRecords = activeAcceptedSuggestions.filter(
+    (record) => record.type === 'merge_activities',
+  )
+  const liveSuggestPayload =
+    preview && [1, 2, 3].includes(step) && (step !== 3 || report)
+      ? buildSuggestPayload(step, {
+          preview,
+          mapping,
+          customAction,
+          delimiterChoice,
+          excludedRows,
+          rowFixes,
+          excludeAllInvalid,
+          activityAliases,
+        })
+      : null
+  const liveSuggestKey =
+    liveSuggestPayload && preview
+      ? suggestionRequestKey(step, preview.upload_id, liveSuggestPayload)
+      : null
+  if (liveSuggestKey) currentSuggestKey.current = liveSuggestKey
+  const suggestCurrent = Boolean(liveSuggestKey) && suggestionsState.key === liveSuggestKey
+  const suggestLoading =
+    Boolean(liveSuggestKey) && (!suggestCurrent || suggestionsState.status === 'loading')
+  const suggestError =
+    suggestCurrent && suggestionsState.status === 'error' ? suggestionsState.error : null
+  const suggestMeta =
+    suggestCurrent && suggestionsState.status === 'ready'
+      ? suggestionsState.data?.meta ?? null
+      : null
+  const suggestForRender =
+    suggestCurrent && suggestionsState.status === 'ready' ? suggestionsState.data : null
+  const suggestRaw =
+    suggestForRender && Array.isArray(suggestForRender.suggestions)
+      ? suggestForRender.suggestions
+      : []
+  const stepTypeSet = SUGGESTION_TYPES_BY_STEP[step] ?? null
+  const dismissedForLive = liveSuggestKey ? dismissedByKey[liveSuggestKey] ?? {} : {}
+  const suggestionItems = []
+  if (stepTypeSet) {
+    for (const s of suggestRaw) {
+      if (!s || !stepTypeSet.has(s.type)) continue
+      if (dismissedForLive[suggestionId(s)]) continue
+      const evaluation = evaluateSuggestion(s)
+      if (!evaluation.visible) continue
+      suggestionItems.push({
+        suggestion: s,
+        canApply: Boolean(evaluation.canApply),
+        reason: evaluation.reason ?? null,
+        note: evaluation.note ?? null,
+        currentDelimiter: evaluation.currentDelimiter,
+      })
+    }
+  }
+  const acceptedItems = activeAcceptedSuggestions
+    .filter((record) => record.step === step && stepTypeSet?.has(record.suggestion?.type))
+    .map((record) => ({
+      suggestion: record.suggestion,
+      record,
+      canApply: true,
+      reason: null,
+      note: null,
     }))
+  const reviewCoverage =
+    step === 3 && report
+      ? {
+          reviewed: suggestMeta?.reviewed_invalid_rows ?? report.invalid_rows?.length ?? 0,
+          total:
+            suggestMeta?.invalid_rows_total ??
+            report.invalid_rows_total ??
+            report.stats?.invalid_events ??
+            0,
+          truncated:
+            suggestMeta?.invalid_rows_truncated ?? Boolean(report.invalid_rows_truncated),
+        }
+      : null
+
+  function captureMeta() {
+    return suggestForRender?.meta ? { ...suggestForRender.meta } : null
+  }
+
+  function makeAcceptedRecord(suggestion, meta, applied = {}) {
+    return {
+      id: suggestion.id,
+      step,
+      type: suggestion.type,
+      suggestion,
+      meta,
+      applied,
+    }
   }
 
   // Revalidate against the stored upload only (no re-upload): the
   // backend reuses its cached parse, so a single row change is cheap
   // even on ~250k-row files.
   async function refreshValidation(next = {}) {
-    if (!preview) return
+    if (!preview) return null
     const exRows = next.excludedRows ?? excludedRows
     const fixes = next.rowFixes ?? rowFixes
     const bulk = next.excludeAllInvalid ?? excludeAllInvalid
+    const aliases = next.activityAliases ?? activityAliases
+    const exCols = next.excludedColumns ?? excludedNames
+    const nextMapping = next.mapping ?? mapping
     setBusy(true)
     setError(null)
     try {
-      const data = await validateUpload(preview.upload_id, cleanMapping(), {
-        excludedColumns: excludedColumns(),
+      const data = await validateUpload(preview.upload_id, orderedMapping(nextMapping), {
+        excludedColumns: exCols,
         excludedRows: exRows,
-        rowFixes: rowFixList(fixes),
+        rowFixes: rowFixListOf(fixes),
         excludeAllInvalid: bulk,
+        activityAliases: aliases,
       })
       setAckWarnings(false)
       setReport(data)
+      return data
     } catch (e) {
       setError(e.message)
+      return null
     } finally {
       setBusy(false)
     }
@@ -312,6 +811,12 @@ export default function ImportWizard({ open, initialFile, onClose, onImported })
     const nextFixes = { ...rowFixes }
     delete nextFixes[rowIndex]
     setRowFixes(nextFixes)
+    setAcceptedSuggestions((prev) =>
+      prev.filter(
+        (record) =>
+          !(record.type === 'fill_activity' && record.suggestion?.row_index === rowIndex),
+      ),
+    )
     await refreshValidation({ rowFixes: nextFixes })
   }
 
@@ -324,6 +829,12 @@ export default function ImportWizard({ open, initialFile, onClose, onImported })
   async function undoExclusion(rowIndex) {
     const nextRows = excludedRows.filter((i) => i !== rowIndex)
     setExcludedRows(nextRows)
+    setAcceptedSuggestions((prev) =>
+      prev.filter(
+        (record) =>
+          !(record.type === 'exclude_row' && record.suggestion?.row_index === rowIndex),
+      ),
+    )
     await refreshValidation({ excludedRows: nextRows })
   }
 
@@ -332,19 +843,339 @@ export default function ImportWizard({ open, initialFile, onClose, onImported })
     await refreshValidation({ excludeAllInvalid: value })
   }
 
+  // ---- Applying / undoing accepted fix suggestions -------------------------
+
+  function applyRoleSuggestions(suggestions) {
+    if (!suggestions?.length) return
+    const meta = captureMeta()
+    const working = { ...mapping }
+    const records = []
+    for (const s of suggestions) {
+      const { role, column } = s
+      if (!ROLE_LABELS[role]) continue
+      if (typeof column !== 'string' || !columns.some((c) => c.name === column)) continue
+      if (working[role] === column) continue
+      const previousMapping = { [role]: working[role] ?? '' }
+      for (const [r, v] of Object.entries(working)) {
+        if (r !== role && v === column) {
+          previousMapping[r] = v
+          working[r] = ''
+        }
+      }
+      working[role] = column
+      records.push(makeAcceptedRecord(s, meta, { previousMapping }))
+    }
+    if (!records.length) return
+    setMapping(working)
+    setAcceptedSuggestions((prev) => [...prev, ...records])
+  }
+
+  function undoRoleSuggestion(record) {
+    const previousMapping = record.applied?.previousMapping ?? {}
+    setMapping((m) => ({ ...m, ...previousMapping }))
+    setAcceptedSuggestions((prev) => prev.filter((r) => r !== record))
+  }
+
+  function applyExcludeColumnSuggestions(suggestions) {
+    if (!suggestions?.length) return
+    const meta = captureMeta()
+    const workingMapping = { ...mapping }
+    let workingActions = { ...customAction }
+    const records = []
+    for (const s of suggestions) {
+      const col = s.column
+      if (typeof col !== 'string' || !columns.some((c) => c.name === col)) continue
+      if (workingActions[col] === 'exclude' && !Object.values(workingMapping).includes(col)) {
+        continue
+      }
+      const mappedRoles = Object.entries(workingMapping)
+        .filter(([, v]) => v === col)
+        .map(([r]) => r)
+      if (mappedRoles.some((r) => REQUIRED_ROLES.has(r))) continue
+      const previousMapping = {}
+      for (const r of mappedRoles) {
+        previousMapping[r] = workingMapping[r]
+        workingMapping[r] = ''
+      }
+      const previousAction = Object.prototype.hasOwnProperty.call(workingActions, col)
+        ? workingActions[col]
+        : null
+      workingActions = { ...workingActions, [col]: 'exclude' }
+      records.push(
+        makeAcceptedRecord(s, meta, {
+          column: col,
+          previousMapping,
+          previousAction,
+        }),
+      )
+    }
+    if (!records.length) return
+    setMapping(workingMapping)
+    setCustomAction(workingActions)
+    setAcceptedSuggestions((prev) => [...prev, ...records])
+  }
+
+  function undoExcludeColumnSuggestion(record) {
+    const col = record.suggestion.column
+    const applied = record.applied ?? {}
+    setMapping((m) => ({ ...m, ...(applied.previousMapping ?? {}) }))
+    setCustomAction((a) => {
+      const next = { ...a }
+      if (applied.previousAction === null || applied.previousAction === undefined) {
+        delete next[col]
+      } else {
+        next[col] = applied.previousAction
+      }
+      return next
+    })
+    setAcceptedSuggestions((prev) => prev.filter((r) => r !== record))
+  }
+
+  async function applyFillSuggestions(suggestions) {
+    if (!suggestions?.length) return
+    const meta = captureMeta()
+    const rowsByIndex = new Map((report?.invalid_rows ?? []).map((r) => [r.row_index, r]))
+    const nextFixes = { ...rowFixes }
+    const records = []
+    for (const s of suggestions) {
+      const rowIndex = s.row_index
+      const activity = suggestionActivity(s)
+      if (!activity) continue
+      if (Object.prototype.hasOwnProperty.call(nextFixes, rowIndex)) continue
+      if (excludedRows.includes(rowIndex) || excludeAllInvalid) continue
+      const row = rowsByIndex.get(rowIndex)
+      if (!row || !row.fixable_activity) continue
+      nextFixes[rowIndex] = activity
+      records.push(makeAcceptedRecord(s, meta, { activity }))
+    }
+    if (!records.length) return
+    setRowFixes(nextFixes)
+    setAcceptedSuggestions((prev) => [...prev, ...records])
+    await refreshValidation({ rowFixes: nextFixes })
+  }
+
+  async function undoFillSuggestion(record) {
+    const rowIndex = record.suggestion.row_index
+    if (!Object.prototype.hasOwnProperty.call(rowFixes, rowIndex)) {
+      setAcceptedSuggestions((prev) => prev.filter((r) => r !== record))
+      return
+    }
+    const nextFixes = { ...rowFixes }
+    delete nextFixes[rowIndex]
+    setRowFixes(nextFixes)
+    setAcceptedSuggestions((prev) => prev.filter((r) => r !== record))
+    await refreshValidation({ rowFixes: nextFixes })
+  }
+
+  async function applyExcludeRowSuggestions(suggestions) {
+    if (!suggestions?.length) return
+    const meta = captureMeta()
+    const invalidIndexes = new Set((report?.invalid_rows ?? []).map((r) => r.row_index))
+    const nextSet = new Set(excludedRows)
+    const records = []
+    for (const s of suggestions) {
+      const rowIndex = s.row_index
+      if (nextSet.has(rowIndex)) continue
+      if (excludeAllInvalid) continue
+      if (!invalidIndexes.has(rowIndex)) continue
+      nextSet.add(rowIndex)
+      records.push(makeAcceptedRecord(s, meta, {}))
+    }
+    if (!records.length) return
+    const nextRows = [...nextSet]
+    setExcludedRows(nextRows)
+    setAcceptedSuggestions((prev) => [...prev, ...records])
+    await refreshValidation({ excludedRows: nextRows })
+  }
+
+  async function undoExcludeRowSuggestion(record) {
+    const rowIndex = record.suggestion.row_index
+    const nextRows = excludedRows.filter((i) => i !== rowIndex)
+    setExcludedRows(nextRows)
+    setAcceptedSuggestions((prev) => prev.filter((r) => r !== record))
+    await refreshValidation({ excludedRows: nextRows })
+  }
+
+  async function applyMergeSuggestions(suggestions) {
+    if (!suggestions?.length) return
+    const meta = captureMeta()
+    const nextAliases = { ...activityAliases }
+    const records = []
+    for (const s of suggestions) {
+      const aliases = cleanAliasMap(s.aliases)
+      const entries = Object.entries(aliases)
+      if (!entries.length) continue
+      if (entries.every(([from, to]) => nextAliases[from] === to)) continue
+      const conflict = entries.some(
+        ([from, to]) =>
+          Object.prototype.hasOwnProperty.call(nextAliases, from) && nextAliases[from] !== to,
+      )
+      if (conflict) continue
+      const previousAliases = {}
+      for (const [from] of entries) {
+        previousAliases[from] = Object.prototype.hasOwnProperty.call(nextAliases, from)
+          ? nextAliases[from]
+          : null
+      }
+      Object.assign(nextAliases, aliases)
+      records.push(
+        makeAcceptedRecord(s, meta, {
+          aliases: { ...aliases },
+          previousAliases,
+        }),
+      )
+    }
+    if (!records.length) return
+    setActivityAliases(nextAliases)
+    setAcceptedSuggestions((prev) => [...prev, ...records])
+    await refreshValidation({ activityAliases: nextAliases })
+  }
+
+  async function undoMergeSuggestion(record) {
+    const previousAliases = record.applied?.previousAliases ?? {}
+    const nextAliases = { ...activityAliases }
+    for (const [alias, previous] of Object.entries(previousAliases)) {
+      if (previous === null || previous === undefined) {
+        delete nextAliases[alias]
+      } else {
+        nextAliases[alias] = previous
+      }
+    }
+    setActivityAliases(nextAliases)
+    setAcceptedSuggestions((prev) => prev.filter((r) => r !== record))
+    await refreshValidation({ activityAliases: nextAliases })
+  }
+
+  function acceptDelimiterSuggestion(s) {
+    if (!file || !preview || !s?.delimiter) return
+    const current = preview.delimiter || (delimiterChoice !== 'auto' ? delimiterChoice : null)
+    if (s.delimiter === current || delimiterChoice === s.delimiter) return
+    const record = {
+      id: s.id,
+      step: 1,
+      type: s.type,
+      suggestion: s,
+      meta: captureMeta(),
+      applied: {
+        previousChoice: delimiterChoice,
+        previousDelimiter: current,
+      },
+    }
+    startPreview(file, { delimiter: s.delimiter, acceptedRecord: record })
+  }
+
+  function undoDelimiterSuggestion(record) {
+    if (!file) return
+    const previousChoice = record.applied?.previousChoice ?? 'auto'
+    setAcceptedSuggestions((prev) => prev.filter((r) => r !== record))
+    startPreview(file, { delimiter: previousChoice })
+  }
+
+  function acceptSuggestion(s) {
+    if (!s) return
+    if (s.type === 'delimiter') acceptDelimiterSuggestion(s)
+    else if (s.type === 'role') applyRoleSuggestions([s])
+    else if (s.type === 'exclude_column') applyExcludeColumnSuggestions([s])
+    else if (s.type === 'fill_activity') applyFillSuggestions([s])
+    else if (s.type === 'exclude_row') applyExcludeRowSuggestions([s])
+    else if (s.type === 'merge_activities') applyMergeSuggestions([s])
+  }
+
+  function acceptAllOfType(type, suggestions) {
+    if (!suggestions?.length) return
+    if (type === 'delimiter') acceptDelimiterSuggestion(suggestions[0])
+    else if (type === 'role') applyRoleSuggestions(suggestions)
+    else if (type === 'exclude_column') applyExcludeColumnSuggestions(suggestions)
+    else if (type === 'fill_activity') applyFillSuggestions(suggestions)
+    else if (type === 'exclude_row') applyExcludeRowSuggestions(suggestions)
+    else if (type === 'merge_activities') applyMergeSuggestions(suggestions)
+  }
+
+  function undoAcceptedSuggestion(record) {
+    if (!record) return
+    const type = record.suggestion?.type
+    if (type === 'delimiter') undoDelimiterSuggestion(record)
+    else if (type === 'role') undoRoleSuggestion(record)
+    else if (type === 'exclude_column') undoExcludeColumnSuggestion(record)
+    else if (type === 'fill_activity') undoFillSuggestion(record)
+    else if (type === 'exclude_row') undoExcludeRowSuggestion(record)
+    else if (type === 'merge_activities') undoMergeSuggestion(record)
+  }
+
+  function dismissSuggestion(s) {
+    if (!liveSuggestKey || !s) return
+    const id = suggestionId(s)
+    setDismissedByKey((prev) => ({
+      ...prev,
+      [liveSuggestKey]: { ...(prev[liveSuggestKey] ?? {}), [id]: true },
+    }))
+  }
+
+  function refreshSuggestions() {
+    const key = liveSuggestKey || currentSuggestKey.current
+    if (key) {
+      suggestionCache.current.delete(key)
+      setDismissedByKey((prev) => (prev[key] ? { ...prev, [key]: {} } : prev))
+    }
+    setSuggestTick((t) => t + 1)
+  }
+
+  function buildAiFixes() {
+    return acceptedSuggestions
+      .filter((record) => isAcceptedStillApplied(record))
+      .map((record) => {
+        const s = record.suggestion
+        const meta = record.meta ?? {}
+        const fix = { type: s.type }
+        if (s.title) fix.title = s.title
+        const reason = s.why ?? s.reason
+        if (reason) fix.reason = reason
+        if (typeof s.confidence === 'number' && Number.isFinite(s.confidence)) {
+          fix.confidence = s.confidence
+        }
+        if (typeof meta.model === 'string' && meta.model.trim()) fix.model = meta.model
+        if (typeof meta.provider_id === 'string' && meta.provider_id.trim()) {
+          fix.provider_id = meta.provider_id
+        }
+        if (typeof meta.model_id === 'string' && meta.model_id.trim()) {
+          fix.model_id = meta.model_id
+        }
+        if (s.column) fix.column = s.column
+        if (s.role) fix.role = s.role
+        if (s.from) fix.from = s.from
+        if (s.to) fix.to = s.to
+        if (typeof s.row_index === 'number') fix.row_index = s.row_index
+        if (typeof s.source_row === 'number') fix.source_row = s.source_row
+        if (s.delimiter) fix.delimiter = s.delimiter
+        if (s.type === 'fill_activity') {
+          const activity = record.applied?.activity ?? suggestionActivity(s)
+          if (activity) fix.activity = activity
+        } else if (s.activity) {
+          fix.activity = s.activity
+        }
+        return fix
+      })
+  }
+
   async function goToReview() {
     if (!requiredFilled || !preview) return
     // A fresh mapping invalidates earlier row decisions.
     setExcludedRows([])
     setRowFixes({})
     setExcludeAllInvalid(false)
+    setActivityAliases({})
     setShowOrdering(false)
     setAckWarnings(false)
+    setAcceptedSuggestions((prev) => prev.filter((record) => record.step !== 3))
     setBusy(true)
     setError(null)
     try {
       const data = await validateUpload(preview.upload_id, cleanMapping(), {
         excludedColumns: excludedColumns(),
+        excludedRows: [],
+        rowFixes: [],
+        excludeAllInvalid: false,
+        activityAliases: {},
       })
       setReport(data)
       setStep(3)
@@ -366,6 +1197,8 @@ export default function ImportWizard({ open, initialFile, onClose, onImported })
         excludedRows,
         rowFixes: rowFixList(rowFixes),
         excludeAllInvalid,
+        activityAliases,
+        aiFixes: buildAiFixes(),
       })
       if (body.error) {
         if (body.errors || body.invalid_rows) {
@@ -533,6 +1366,23 @@ export default function ImportWizard({ open, initialFile, onClose, onImported })
                     </select>
                   </label>
                 </div>
+                <FixSuggestionsPanel
+                  step={1}
+                  className="mt-3"
+                  loading={suggestLoading}
+                  error={suggestError}
+                  meta={suggestMeta}
+                  items={suggestionItems}
+                  acceptedItems={acceptedItems}
+                  busy={busy}
+                  emptyMessage="No delimiter suggestions for the current preview."
+                  onAccept={acceptSuggestion}
+                  onDismiss={dismissSuggestion}
+                  onAcceptAll={acceptAllOfType}
+                  onUndo={undoAcceptedSuggestion}
+                  onRefresh={refreshSuggestions}
+                  onRetry={refreshSuggestions}
+                />
                 <div className="mt-4 max-h-96 overflow-auto rounded-card border border-rule">
                   <table className="w-full text-left">
                     <thead className="sticky top-0 bg-paper-3">
@@ -578,6 +1428,23 @@ export default function ImportWizard({ open, initialFile, onClose, onImported })
                   Suggested mappings are pre-filled from the column names. Change any of them;
                   the three required fields must be mapped before continuing.
                 </p>
+                <FixSuggestionsPanel
+                  step={2}
+                  className="mt-3"
+                  loading={suggestLoading}
+                  error={suggestError}
+                  meta={suggestMeta}
+                  items={suggestionItems}
+                  acceptedItems={acceptedItems}
+                  busy={busy}
+                  emptyMessage="No role or column exclusion suggestions for the current mapping."
+                  onAccept={acceptSuggestion}
+                  onDismiss={dismissSuggestion}
+                  onAcceptAll={acceptAllOfType}
+                  onUndo={undoAcceptedSuggestion}
+                  onRefresh={refreshSuggestions}
+                  onRetry={refreshSuggestions}
+                />
                 <div className="mt-4 grid gap-4 sm:grid-cols-3">
                   {REQUIRED.map(({ role, label }) => (
                     <label key={role} className="block text-sm font-medium text-ink">
@@ -661,9 +1528,7 @@ export default function ImportWizard({ open, initialFile, onClose, onImported })
                           <select
                             className="h-10 rounded-card border border-rule bg-paper px-3 text-sm text-ink"
                             value={customAction[c.name] ?? 'custom'}
-                            onChange={(e) =>
-                              setCustomAction((a) => ({ ...a, [c.name]: e.target.value }))
-                            }
+                            onChange={(e) => setColumnAction(c.name, e.target.value)}
                             aria-label={`Action for column ${c.name}`}
                           >
                             <option value="custom">Keep as custom attribute</option>
@@ -812,6 +1677,25 @@ export default function ImportWizard({ open, initialFile, onClose, onImported })
                       </div>
                     )}
 
+                    <FixSuggestionsPanel
+                      step={3}
+                      className="mt-4"
+                      loading={suggestLoading}
+                      error={suggestError}
+                      meta={suggestMeta}
+                      coverage={reviewCoverage}
+                      items={suggestionItems}
+                      acceptedItems={acceptedItems}
+                      busy={busy}
+                      emptyMessage="No row or activity suggestions for the current state."
+                      onAccept={acceptSuggestion}
+                      onDismiss={dismissSuggestion}
+                      onAcceptAll={acceptAllOfType}
+                      onUndo={undoAcceptedSuggestion}
+                      onRefresh={refreshSuggestions}
+                      onRetry={refreshSuggestions}
+                    />
+
                     {unresolvedInvalid > 0 && (
                       <div className="mt-4 space-y-2">
                         <p className="text-sm font-bold text-error">
@@ -851,7 +1735,10 @@ export default function ImportWizard({ open, initialFile, onClose, onImported })
                       </div>
                     )}
 
-                    {(excludeAllInvalid || excludedRows.length > 0 || Object.keys(rowFixes).length > 0) && (
+                    {(excludeAllInvalid ||
+                      excludedRows.length > 0 ||
+                      Object.keys(rowFixes).length > 0 ||
+                      Object.keys(activityAliases).length > 0) && (
                       <div className="mt-4 space-y-1.5 text-sm text-ink-2">
                         <p className="font-bold text-ink">Your row decisions</p>
                         {excludeAllInvalid && (
@@ -892,6 +1779,25 @@ export default function ImportWizard({ open, initialFile, onClose, onImported })
                               type="button"
                               disabled={busy}
                               onClick={() => undoActivityFix(Number(rowIndex))}
+                              className="font-medium text-accent underline disabled:opacity-50"
+                            >
+                              Undo
+                            </button>
+                          </p>
+                        ))}
+                        {activeMergeRecords.map((record) => (
+                          <p key={`merge-${record.id}`} className="flex flex-wrap items-center gap-2">
+                            <span>
+                              Activities merged:{' '}
+                              {Object.entries(cleanAliasMap(record.suggestion.aliases))
+                                .map(([from, to]) => `“${from}” → “${to}”`)
+                                .join(', ')}
+                              {record.meta?.source === 'ai' ? ' (AI suggestion)' : ''}.
+                            </span>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => undoMergeSuggestion(record)}
                               className="font-medium text-accent underline disabled:opacity-50"
                             >
                               Undo

@@ -1,24 +1,84 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import cytoscape from 'cytoscape'
 import dagre from 'cytoscape-dagre'
-import { ArrowRight, Crosshair, Maximize, Minus, Plus, RotateCcw, Search, X } from 'lucide-react'
+import {
+  ArrowRight,
+  Crosshair,
+  Maximize,
+  Minus,
+  Plus,
+  RotateCcw,
+  Search,
+  SlidersHorizontal,
+  X,
+} from 'lucide-react'
 import { formatDuration } from '../duration'
-import { buildElements, buildStylesheet, graphStats, levelPositions, tokenColor } from './processGraph'
+import {
+  buildElements,
+  buildStylesheet,
+  graphStats,
+  levelPositions,
+  refsToElementIds,
+  tokenColor,
+} from './processGraph'
 
 cytoscape.use(dagre)
 
-function runLayout(cy, dfg) {
+function prefersReducedMotion() {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  )
+}
+
+// Give each dfg object identity a version number so presets/highlights can
+// tell "same graph, re-rendered" apart from "new analysis".
+const DFG_VERSIONS = new WeakMap()
+let dfgVersionSeq = 0
+function dfgVersion(dfg) {
+  if (!dfg || typeof dfg !== 'object') return 0
+  let version = DFG_VERSIONS.get(dfg)
+  if (!version) {
+    dfgVersionSeq += 1
+    version = dfgVersionSeq
+    DFG_VERSIONS.set(dfg, version)
+  }
+  return version
+}
+
+function capZoom(cy) {
+  const cap = 1.15
+  if (cy.zoom() > cap) {
+    const rect = cy.container()?.getBoundingClientRect?.()
+    if (!rect) return
+    cy.zoom({ level: cap, renderedPosition: { x: rect.width / 2, y: rect.height / 2 } })
+  }
+}
+
+function fitElements(cy, elements, padding = 80) {
+  if (elements && elements.length) {
+    cy.fit(elements, padding)
+    capZoom(cy)
+  } else {
+    cy.fit(undefined, 36)
+    capZoom(cy)
+  }
+}
+
+function runLayout(cy, dfg, focusRef = null) {
   // Fit only once the layout has settled: Dagre positions nodes
   // asynchronously, and fitting earlier frames the pre-layout graph.
   // Belt and braces: fit on layoutstop, and again after two frames.
   const doFit = () => {
     if (cy.destroyed()) return
-    cy.fit(undefined, 36)
-    const cap = 1.15
-    if (cy.zoom() > cap) {
-      const rect = cy.container().getBoundingClientRect()
-      cy.zoom({ level: cap, renderedPosition: { x: rect.width / 2, y: rect.height / 2 } })
+    const focus = typeof focusRef === 'function' ? focusRef(cy) : null
+    if (focus && focus.length) {
+      fitElements(cy, focus, 80)
+      return
     }
+    cy.fit(undefined, 36)
+    capZoom(cy)
   }
   const run = (layout) => {
     layout.on('layoutstop', doFit)
@@ -92,7 +152,13 @@ function DetailRow({ label, value }) {
   )
 }
 
-export default function ProcessDiagram({ dfg }) {
+export default function ProcessDiagram({
+  dfg,
+  analysisId = null,
+  diagramPreset = null,
+  presetKey = null,
+  highlight = null,
+}) {
   const containerRef = useRef(null)
   const cyRef = useRef(null)
   const minimapRef = useRef(null)
@@ -100,8 +166,13 @@ export default function ProcessDiagram({ dfg }) {
   const rafRef = useRef(null)
   const dfgRef = useRef(dfg)
   dfgRef.current = dfg
+  const focusIdsRef = useRef(null)
+  const appliedPresetRef = useRef(null)
+  const lastHighlightRef = useRef(null)
+  const hadHighlightRef = useRef(false)
 
   const [selected, setSelected] = useState(null)
+  const [focusIds, setFocusIds] = useState(null)
   const [search, setSearch] = useState('')
   const [minFreq, setMinFreq] = useState(1)
   const [hideInfrequent, setHideInfrequent] = useState(false)
@@ -111,7 +182,14 @@ export default function ProcessDiagram({ dfg }) {
   const [viewport, setViewport] = useState(null)
 
   const stateRef = useRef({})
-  stateRef.current = { search, minFreq, hideInfrequent, perfOn, selected }
+  stateRef.current = {
+    search,
+    minFreq,
+    hideInfrequent,
+    perfOn,
+    selected,
+    focus: focusIds ? { ids: focusIds } : null,
+  }
 
   const stats = useMemo(() => graphStats(dfg), [dfg])
   const maxCount = Math.max(1, ...((dfg?.edges ?? []).map((e) => e.count)))
@@ -165,17 +243,95 @@ export default function ProcessDiagram({ dfg }) {
     })
   }, [])
 
-  // Recompute transient classes (filters, performance, search, selection)
-  // without rebuilding elements.
+  const clearFocus = useCallback(() => {
+    focusIdsRef.current = null
+    setFocusIds(null)
+  }, [])
+
+  // Cytoscape collection of the currently focused elements, used by the
+  // layout fit so a preset/highlight zoom is not overwritten by layoutstop.
+  const getFocusElements = useCallback((cy) => {
+    const ids = focusIdsRef.current
+    if (!cy || !ids || !ids.length) return null
+    const elements = cy.collection()
+    ids.forEach((id) => {
+      const el = cy.getElementById(id)
+      if (el.length) elements.merge(el)
+    })
+    return elements.length ? elements : null
+  }, [])
+
+  // Recompute transient classes (filters, performance, search, selection,
+  // highlight focus) without rebuilding elements.
   const applyVisualState = useCallback(() => {
     const cy = cyRef.current
     if (!cy || cy.destroyed()) return
-    const { search: q, minFreq: mf, hideInfrequent: hi, perfOn: perf, selected: sel } = stateRef.current
+    const {
+      search: q,
+      minFreq: mf,
+      hideInfrequent: hi,
+      perfOn: perf,
+      selected: sel,
+      focus,
+    } = stateRef.current
     const threshold = Math.max(mf ?? 1, hi ? 2 : 1)
     cy.batch(() => {
       cy.edges().forEach((e) => e.toggleClass('filtered-out', e.data('count') < threshold))
       cy.nodes().toggleClass('perf-off', !perf)
       cy.elements().removeClass('dim hl-path selected search-hit')
+
+      const activeFocusIds = Array.isArray(focus?.ids) ? focus.ids : []
+      const focusNodes = []
+      const focusEdges = []
+      activeFocusIds.forEach((id) => {
+        const el = cy.getElementById(id)
+        if (!el.length) return
+        if (el.isNode()) focusNodes.push(el)
+        else if (el.isEdge()) focusEdges.push(el)
+      })
+
+      if (focusNodes.length > 0 || focusEdges.length > 0) {
+        const primaryNode =
+          sel?.kind === 'node'
+            ? focusNodes.find((n) => n.data('activity') === sel.activity) ?? null
+            : null
+        const primaryEdge =
+          sel?.kind === 'edge' ? focusEdges.find((e) => e.id() === sel.id) ?? null : null
+        const keepNodeIds = new Set(focusNodes.map((n) => n.id()))
+        const keepEdgeIds = new Set(focusEdges.map((e) => e.id()))
+        // A single focused node keeps today's node-selection look: the node
+        // plus its upstream/downstream path. Multi-node and edge focuses
+        // highlight exactly the referenced elements.
+        if (primaryNode && focusNodes.length === 1 && focusEdges.length === 0) {
+          const pathNodes = primaryNode
+            .union(primaryNode.predecessors('node'))
+            .union(primaryNode.successors('node'))
+          pathNodes.forEach((n) => keepNodeIds.add(n.id()))
+          cy.edges().forEach((e) => {
+            if (keepNodeIds.has(e.source().id()) && keepNodeIds.has(e.target().id())) {
+              keepEdgeIds.add(e.id())
+            }
+          })
+        } else if (primaryEdge && focusNodes.length === 0) {
+          // Edge-only reference (e.g. an ask answer naming just the edge):
+          // keep its endpoint activities visible alongside the edge.
+          primaryEdge.connectedNodes().forEach((n) => keepNodeIds.add(n.id()))
+        }
+        cy.nodes().forEach((n) => {
+          const keep = keepNodeIds.has(n.id())
+          n.toggleClass('hl-path', keep)
+          n.toggleClass('dim', !keep)
+        })
+        cy.edges().forEach((e) => {
+          const keep = keepEdgeIds.has(e.id())
+          e.toggleClass('hl-path', keep)
+          e.toggleClass('dim', !keep)
+        })
+        if (primaryNode) primaryNode.addClass('selected')
+        else if (primaryEdge) primaryEdge.addClass('selected')
+        return
+      }
+
       if (sel?.kind === 'node') {
         const node = cy.nodes().filter((n) => n.data('activity') === sel.activity)
         if (node.length) {
@@ -213,6 +369,80 @@ export default function ProcessDiagram({ dfg }) {
     })
   }, [])
 
+  // Centre/zoom on focused elements. Respects reduced motion.
+  const focusViewport = useCallback((elements) => {
+    const cy = cyRef.current
+    if (!cy || cy.destroyed()) return
+    const collection = cy.collection()
+    elements.forEach((el) => collection.merge(el))
+    if (!collection.length) return
+    if (prefersReducedMotion()) {
+      fitElements(cy, collection, 80)
+      return
+    }
+    try {
+      cy.animate(
+        { fit: { eles: collection, padding: 80 } },
+        {
+          duration: 350,
+          complete: () => {
+            if (!cy.destroyed()) capZoom(cy)
+          },
+        },
+      )
+    } catch {
+      fitElements(cy, collection, 80)
+    }
+  }, [])
+
+  // Apply "node:..."/"edge:..." refs as an active highlight: all referenced
+  // elements get the hl-path class, an edge (or the first node) becomes the
+  // selection, referenced edges are made visible, and the viewport focuses
+  // the group.
+  const applyFocusRefs = useCallback(
+    (refs, { relaxFilters = true, threshold: thresholdOverride = null } = {}) => {
+      const cy = cyRef.current
+      const graph = dfgRef.current
+      if (!cy || cy.destroyed() || !graph) return false
+      const ids = refsToElementIds(graph, refs)
+      const elements = []
+      ids.forEach((id) => {
+        const el = cy.getElementById(id)
+        if (el.length) elements.push(el)
+      })
+      if (elements.length === 0) {
+        focusIdsRef.current = null
+        setFocusIds(null)
+        setSelected(null)
+        return false
+      }
+      const edges = elements.filter((el) => el.isEdge())
+      const nodes = elements.filter((el) => el.isNode())
+      if (relaxFilters && edges.length > 0) {
+        const current = stateRef.current
+        const threshold =
+          thresholdOverride ?? Math.max(current.minFreq ?? 1, current.hideInfrequent ? 2 : 1)
+        if (edges.some((edge) => (edge.data('count') ?? 0) < threshold)) {
+          setMinFreq(1)
+          setHideInfrequent(false)
+        }
+      }
+      // Make sure the focus targets are visible right away (the visual
+      // state effect reconciles filters on the next render).
+      elements.forEach((el) => el.removeClass('filtered-out'))
+      focusIdsRef.current = ids
+      setFocusIds(ids)
+      if (edges.length > 0) {
+        setSelected({ kind: 'edge', id: edges[0].id(), data: { ...edges[0].data() } })
+      } else if (nodes.length > 0) {
+        setSelected({ kind: 'node', activity: nodes[0].data('activity') })
+      }
+      focusViewport(elements)
+      return true
+    },
+    [focusViewport],
+  )
+
   // Create the Cytoscape instance once; destroy it on unmount.
   useEffect(() => {
     if (!containerRef.current) return undefined
@@ -227,20 +457,28 @@ export default function ProcessDiagram({ dfg }) {
     })
     cyRef.current = cy
 
+    const clearFocusForInteraction = () => {
+      focusIdsRef.current = null
+      setFocusIds(null)
+    }
+
     cy.on('tap', 'node', (e) => {
+      clearFocusForInteraction()
       setSelected({ kind: 'node', activity: e.target.data('activity') })
     })
     cy.on('tap', 'edge', (e) => {
+      clearFocusForInteraction()
       setSelected({ kind: 'edge', id: e.target.id(), data: { ...e.target.data() } })
     })
     cy.on('tap', (e) => {
-      if (e.target === cy) setSelected(null)
+      if (e.target === cy) {
+        clearFocusForInteraction()
+        setSelected(null)
+      }
     })
     const showTip = (e) => {
       const d = e.target.data()
-      const title =
-        d.activity ??
-        `${d.sourceName} to ${d.targetName}`
+      const title = d.activity ?? `${d.sourceName} to ${d.targetName}`
       const lines =
         d.activity !== undefined
           ? [
@@ -264,7 +502,10 @@ export default function ProcessDiagram({ dfg }) {
     })
 
     const onKey = (e) => {
-      if (e.key === 'Escape') setSelected(null)
+      if (e.key === 'Escape') {
+        clearFocusForInteraction()
+        setSelected(null)
+      }
     }
     window.addEventListener('keydown', onKey)
 
@@ -288,17 +529,19 @@ export default function ProcessDiagram({ dfg }) {
       cy.style(buildStylesheet(s))
       cy.add(buildElements(dfg, s, stateRef.current.freqLabels ?? true))
     })
-    runLayout(cy, dfg)
+    focusIdsRef.current = null
+    setFocusIds(null)
     setSelected(null)
+    runLayout(cy, dfg, getFocusElements)
     startPulse()
     scheduleViewport()
-  }, [dfg, startPulse, scheduleViewport])
+  }, [dfg, startPulse, scheduleViewport, getFocusElements])
 
-  // Visual state: filters, performance, search and selection classes.
+  // Visual state: filters, performance, search, selection and focus classes.
   useEffect(() => {
     applyVisualState()
     scheduleViewport()
-  }, [search, minFreq, hideInfrequent, perfOn, selected, applyVisualState, scheduleViewport])
+  }, [search, minFreq, hideInfrequent, perfOn, selected, focusIds, applyVisualState, scheduleViewport])
 
   // Frequency labels: update label data in place, no rebuild.
   useEffect(() => {
@@ -309,6 +552,63 @@ export default function ProcessDiagram({ dfg }) {
     })
     scheduleViewport()
   }, [freqLabels, dfg, scheduleViewport])
+
+  // Plan diagram preset: applied once per (analysis, presetKey, dfg). Later
+  // re-renders or polling updates with the same key never overwrite manual
+  // toolbar changes.
+  const presetApplyKey = diagramPreset
+    ? `${analysisId ?? ''}|${presetKey ?? ''}|${dfgVersion(dfg)}`
+    : null
+
+  useEffect(() => {
+    if (!diagramPreset || !presetApplyKey) return
+    if (appliedPresetRef.current === presetApplyKey) return
+    appliedPresetRef.current = presetApplyKey
+    const preset = diagramPreset
+    if (typeof preset.performance === 'boolean') setPerfOn(preset.performance)
+    if (typeof preset.frequency_labels === 'boolean') setFreqLabels(preset.frequency_labels)
+    const nextHide = Boolean(preset.hide_infrequent)
+    setHideInfrequent(nextHide)
+    const rawMin = Number(preset.min_frequency)
+    const nextMin = Number.isFinite(rawMin) ? Math.round(rawMin) : 1
+    const clampedMin = Math.min(maxCount, Math.max(1, nextMin))
+    setMinFreq(clampedMin)
+    const refs = Array.isArray(preset.focus_refs) ? preset.focus_refs : []
+    if (refs.length > 0) {
+      // Use the preset's own filter threshold when deciding whether the
+      // focused edges would be hidden, relaxing the filters if needed so the
+      // plan's focus stays visible.
+      applyFocusRefs(refs, { threshold: Math.max(clampedMin, nextHide ? 2 : 1) })
+    } else {
+      focusIdsRef.current = null
+      setFocusIds(null)
+      setSelected(null)
+    }
+  }, [diagramPreset, presetApplyKey, maxCount, applyFocusRefs])
+
+  // External highlight (clicked insight card or "Show on diagram" from Ask):
+  // keyed by nonce/refs so one click applies exactly one highlight action.
+  // Passing highlight=null afterwards (another target type was selected)
+  // clears the diagram highlight without touching a preset's own focus.
+  useEffect(() => {
+    if (!highlight) {
+      if (hadHighlightRef.current) {
+        hadHighlightRef.current = false
+        lastHighlightRef.current = null
+        focusIdsRef.current = null
+        setFocusIds(null)
+        setSelected(null)
+      }
+      return
+    }
+    if (!dfg) return
+    hadHighlightRef.current = true
+    const refs = Array.isArray(highlight.refs) ? highlight.refs : []
+    const key = `${dfgVersion(dfg)}:${highlight.nonce ?? refs.join('|')}`
+    if (lastHighlightRef.current === key) return
+    lastHighlightRef.current = key
+    applyFocusRefs(refs)
+  }, [highlight, dfg, applyFocusRefs])
 
   function zoomBy(factor) {
     const cy = cyRef.current
@@ -328,14 +628,35 @@ export default function ProcessDiagram({ dfg }) {
     }
   }
 
+  // Existing Reset: clears search, filters and selection, then relayouts.
   function resetView() {
     const cy = cyRef.current
+    focusIdsRef.current = null
+    setFocusIds(null)
     setSelected(null)
     setSearch('')
     setMinFreq(1)
     setHideInfrequent(false)
     if (cy && !cy.destroyed()) {
-      runLayout(cy, dfgRef.current)
+      runLayout(cy, dfgRef.current, getFocusElements)
+      scheduleViewport()
+    }
+  }
+
+  // Reset to default: restores today's initial diagram state in full,
+  // including Performance and Frequency labels, and clears any highlight.
+  function resetToDefault() {
+    const cy = cyRef.current
+    focusIdsRef.current = null
+    setFocusIds(null)
+    setSelected(null)
+    setSearch('')
+    setMinFreq(1)
+    setHideInfrequent(false)
+    setPerfOn(true)
+    setFreqLabels(true)
+    if (cy && !cy.destroyed()) {
+      runLayout(cy, dfgRef.current, getFocusElements)
       scheduleViewport()
     }
   }
@@ -346,6 +667,8 @@ export default function ProcessDiagram({ dfg }) {
     if (!cy || !q) return
     const hit = cy.nodes().find((n) => n.data('activity').toLowerCase().includes(q))
     if (hit) {
+      focusIdsRef.current = null
+      setFocusIds(null)
       setSelected({ kind: 'node', activity: hit.data('activity') })
       centreNode(hit.data('activity'))
     }
@@ -434,7 +757,7 @@ export default function ProcessDiagram({ dfg }) {
 
         <div className="flex-1" />
 
-        <div className="flex gap-1.5">
+        <div className="flex flex-wrap gap-1.5">
           <button type="button" className={btn} onClick={() => zoomBy(1.25)} aria-label="Zoom in">
             <Plus className="h-4 w-4" aria-hidden />
           </button>
@@ -444,8 +767,21 @@ export default function ProcessDiagram({ dfg }) {
           <button type="button" className={btn} onClick={() => cyRef.current?.fit(undefined, 36)}>
             <Maximize className="h-4 w-4" aria-hidden /> Fit
           </button>
-          <button type="button" className={btn} onClick={resetView}>
+          <button
+            type="button"
+            className={btn}
+            onClick={resetView}
+            title="Clear search, filters and selection, then relayout"
+          >
             <RotateCcw className="h-4 w-4" aria-hidden /> Reset
+          </button>
+          <button
+            type="button"
+            className={btn}
+            onClick={resetToDefault}
+            title="Restore the default diagram settings"
+          >
+            <SlidersHorizontal className="h-4 w-4" aria-hidden /> Reset to default
           </button>
         </div>
       </div>
@@ -524,7 +860,10 @@ export default function ProcessDiagram({ dfg }) {
               </h3>
               <button
                 type="button"
-                onClick={() => setSelected(null)}
+                onClick={() => {
+                  clearFocus()
+                  setSelected(null)
+                }}
                 aria-label="Close details"
                 className="rounded-card border border-rule p-1 text-muted hover:text-ink"
               >

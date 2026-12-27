@@ -113,9 +113,23 @@ export async function previewUpload(file, { onProgress, delimiter } = {}) {
 export async function validateUpload(
   uploadId,
   mapping,
-  { excludedColumns = [], excludedRows = [], rowFixes = [], excludeAllInvalid = false } = {},
+  {
+    excludedColumns = [],
+    excludedRows = [],
+    rowFixes = [],
+    excludeAllInvalid = false,
+    activityAliases = {},
+  } = {},
 ) {
-  const cacheKey = optionsKey({ uploadId, mapping, excludedColumns, excludedRows, rowFixes, excludeAllInvalid })
+  const cacheKey = optionsKey({
+    uploadId,
+    mapping,
+    excludedColumns,
+    excludedRows,
+    rowFixes,
+    excludeAllInvalid,
+    activityAliases,
+  })
   const cached = validateCache.get(cacheKey)
   if (cached) return cached
   const body = await postJson('/api/import/validate', {
@@ -125,6 +139,7 @@ export async function validateUpload(
     excluded_rows: excludedRows,
     row_fixes: rowFixes,
     exclude_all_invalid: excludeAllInvalid,
+    activity_aliases: activityAliases,
   })
   if (body.error) throw new Error(body.error)
   setCache(validateCache, cacheKey, body, 10)
@@ -134,11 +149,28 @@ export async function validateUpload(
 export async function importUpload(
   uploadId,
   mapping,
-  { onProgress, excludedColumns = [], excludedRows = [], rowFixes = [], excludeAllInvalid = false } = {},
+  {
+    onProgress,
+    excludedColumns = [],
+    excludedRows = [],
+    rowFixes = [],
+    excludeAllInvalid = false,
+    activityAliases = {},
+    aiFixes = [],
+  } = {},
 ) {
   // Same file + mapping + row decisions already imported in this
   // session: return the cached result without contacting the API.
-  const cacheKey = optionsKey({ uploadId, mapping, excludedColumns, excludedRows, rowFixes, excludeAllInvalid })
+  const cacheKey = optionsKey({
+    uploadId,
+    mapping,
+    excludedColumns,
+    excludedRows,
+    rowFixes,
+    excludeAllInvalid,
+    activityAliases,
+    aiFixes,
+  })
   const cached = importCache.get(cacheKey)
   if (cached) {
     onProgress?.(100)
@@ -155,6 +187,8 @@ export async function importUpload(
       excluded_rows: excludedRows,
       row_fixes: rowFixes,
       exclude_all_invalid: excludeAllInvalid,
+      activity_aliases: activityAliases,
+      ai_fixes: aiFixes,
     },
     onProgress,
   )
@@ -187,4 +221,74 @@ export async function loadHistoryItem(historyId) {
 
 export async function clearHistory() {
   return parse(await fetch('/api/import/history/clear', { method: 'POST' }))
+}
+
+// ---- AI providers and settings ----------------------------------------------
+
+function postAiJson(path, payload) {
+  return fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function fetchAiStatus() {
+  return parse(await fetch('/api/ai/status'))
+}
+
+export async function fetchAiProviders({ refresh = false } = {}) {
+  return parse(await fetch(`/api/ai/providers${refresh ? '?refresh=1' : ''}`))
+}
+
+export async function refreshAiProviders() {
+  return parse(await postAiJson('/api/ai/providers/refresh', {}))
+}
+
+export async function fetchAiSettings() {
+  return parse(await fetch('/api/ai/settings'))
+}
+
+export async function saveAiSettings(settings) {
+  return parse(await postAiJson('/api/ai/settings', settings))
+}
+
+// Resolves with the test payload even when result.ok is false: provider or
+// sidecar failures are reported in-band (200) and only HTTP/body errors throw.
+export async function testAiConnection({ provider_id, model_id }) {
+  return parse(await postAiJson('/api/ai/test', { provider_id, model_id }))
+}
+
+export async function saveAiProviderKey(providerId, apiKey) {
+  return parse(
+    await postAiJson('/api/ai/provider-key', { provider_id: providerId, api_key: apiKey }),
+  )
+}
+
+// ---- AI plans, jobs, preview, fixes and questions ---------------------------
+
+export async function startAiPlan(analysisId, { force = false, auto = false } = {}) {
+  return parse(
+    await postAiJson('/api/ai/plan', { analysis_id: analysisId, force, auto }),
+  )
+}
+
+export async function fetchAiJob(jobId) {
+  return parse(await postAiJson('/api/ai/job', { job_id: jobId }))
+}
+
+export async function cancelAiJob(jobId) {
+  return parse(await postAiJson('/api/ai/cancel', { job_id: jobId }))
+}
+
+export async function previewAiPayload(analysisId, overrides = {}) {
+  return parse(await postAiJson('/api/ai/preview', { analysis_id: analysisId, ...overrides }))
+}
+
+export async function suggestAiFixes(payload) {
+  return parse(await postAiJson('/api/ai/suggest-fixes', payload))
+}
+
+export async function askAi(analysisId, question) {
+  return parse(await postAiJson('/api/ai/ask', { analysis_id: analysisId, question }))
 }

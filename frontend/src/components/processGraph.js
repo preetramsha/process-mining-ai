@@ -252,3 +252,95 @@ export function buildStylesheet(stats) {
     { selector: 'edge.filtered-out', style: { display: 'none' } },
   ]
 }
+
+// ---- Diagram reference helpers --------------------------------------------
+// Plan `focus_refs` and ask `diagram_refs` use two string forms:
+//   "node:<activity>"              -> node element id `n<index>` (dfg.nodes order)
+//   "edge:<source> -> <target>"    -> edge element id `e<index>` (dfg.edges order)
+// These ids match the ones `buildElements` assigns, so refs map directly to
+// Cytoscape elements.
+
+export function nodeElementId(dfg, activity) {
+  const index = (dfg?.nodes ?? []).indexOf(activity)
+  return index >= 0 ? `n${index}` : null
+}
+
+export function edgeElementId(dfg, source, target) {
+  const index = (dfg?.edges ?? []).findIndex((e) => e.source === source && e.target === target)
+  return index >= 0 ? `e${index}` : null
+}
+
+export function parseDiagramRef(ref) {
+  if (typeof ref !== 'string') return null
+  const text = ref.trim()
+  if (text.startsWith('node:')) {
+    const activity = text.slice('node:'.length)
+    return activity ? { kind: 'node', activity } : null
+  }
+  if (text.startsWith('edge:')) {
+    const body = text.slice('edge:'.length)
+    const arrow = body.indexOf(' -> ')
+    if (arrow <= 0) return null
+    const source = body.slice(0, arrow)
+    const target = body.slice(arrow + ' -> '.length)
+    if (!source || !target) return null
+    return { kind: 'edge', source, target }
+  }
+  return null
+}
+
+// Resolve refs to Cytoscape element ids for the given dfg, deduplicated and
+// in ref order. Unknown activities/edges are skipped.
+export function refsToElementIds(dfg, refs) {
+  const ids = []
+  const seen = new Set()
+  const add = (id) => {
+    if (id && !seen.has(id)) {
+      seen.add(id)
+      ids.push(id)
+    }
+  }
+  for (const ref of Array.isArray(refs) ? refs : []) {
+    const parsed = parseDiagramRef(ref)
+    if (!parsed) continue
+    if (parsed.kind === 'node') add(nodeElementId(dfg, parsed.activity))
+    else add(edgeElementId(dfg, parsed.source, parsed.target))
+  }
+  return ids
+}
+
+// Build valid "edge:..."/"node:..." refs from a fact's `refs` shape
+// (wait_edge: edge + nodes; rework: nodes/edges; endings: nodes).
+export function factToDiagramRefs(fact) {
+  const refs = fact?.refs && typeof fact.refs === 'object' ? fact.refs : {}
+  const out = []
+  const seen = new Set()
+  const add = (ref) => {
+    if (ref && !seen.has(ref)) {
+      seen.add(ref)
+      out.push(ref)
+    }
+  }
+  const edges = []
+  if (refs.edge && typeof refs.edge === 'object') edges.push(refs.edge)
+  if (Array.isArray(refs.edges)) {
+    for (const edge of refs.edges) if (edge && typeof edge === 'object') edges.push(edge)
+  }
+  for (const edge of edges) {
+    if (edge.source == null || edge.target == null) continue
+    const source = String(edge.source)
+    const target = String(edge.target)
+    if (!source || !target) continue
+    add(`edge:${source} -> ${target}`)
+  }
+  if (Array.isArray(refs.nodes)) {
+    for (const node of refs.nodes) {
+      if (node == null) continue
+      const activity = String(node)
+      if (activity) add(`node:${activity}`)
+    }
+  }
+  return out
+}
+
+export const diagramRefsFromFact = factToDiagramRefs
