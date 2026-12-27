@@ -365,7 +365,6 @@ export default function ImportWizard({ open, initialFile, onClose, onImported })
       setDelimiterChoice('auto')
       setSuggestionsState({ key: null, step: null, status: 'idle', data: null, error: null })
       setDismissedByKey({})
-      setSuggestTick(0)
       suggestionCache.current.clear()
       suggestionSeq.current += 1
       currentSuggestKey.current = null
