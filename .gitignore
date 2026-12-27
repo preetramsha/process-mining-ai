@@ -8,3 +8,8 @@ wheels/
 
 # Virtual environments
 .venv
+
+# AI sidecar / runtime (local only)
+/data/
+/ai-settings.json
+ai-service/node_modules/

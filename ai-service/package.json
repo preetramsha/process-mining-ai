@@ -1,0 +1,15 @@
+{
+  "name": "process-mining-ai-service",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "start": "bun server.js",
+    "dev": "bun server.js",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.6.7",
+    "@opencode/sdk": "2.6.7"
+  }
+}
