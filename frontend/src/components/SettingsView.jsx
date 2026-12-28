@@ -798,7 +798,7 @@ export default function SettingsView({ data = null, analysisId = null, onBack })
 
           {status && status.sidecar_reachable === true && status.sidecar_ready === false && (
             <p className="mt-4 border-t border-rule pt-4 text-sm text-muted">
-              <span className="font-medium text-ink-2">Sidecar reachable, OpenCode not ready yet.</span>
+              <span className="font-medium text-ink-2">Sidecar reachable, AI host not ready yet.</span>
               {status.sidecar_error ? ` ${status.sidecar_error}` : ''}
             </p>
           )}
@@ -813,7 +813,7 @@ export default function SettingsView({ data = null, analysisId = null, onBack })
       {/* 2 · Provider */}
       <Panel
         title="2 · Provider"
-        subtitle="Live providers and connection state from the local OpenCode instance."
+        subtitle="Live providers and connection state from the local AI service."
         actions={
           <button
             type="button"
@@ -878,7 +878,7 @@ export default function SettingsView({ data = null, analysisId = null, onBack })
         ) : !catalogLoaded ? (
           <p role="status" className="text-sm text-muted">
             {providersLoading
-              ? 'Loading providers from the local OpenCode instance…'
+              ? 'Loading providers from the local AI service…'
               : 'No provider catalog loaded yet.'}
           </p>
         ) : (
@@ -897,7 +897,7 @@ export default function SettingsView({ data = null, analysisId = null, onBack })
               <div className="mt-3 rounded-card border border-dashed border-rule bg-paper px-4 py-4">
                 <p className="text-sm font-bold text-ink">No providers connected yet.</p>
                 <p className="mt-1 text-sm text-muted">
-                  Save an API key below, or run the OpenCode CLI commands below, then click Refresh
+                  Save an API key below, or connect with the AI CLI below, then click Refresh
                   models.
                 </p>
               </div>
@@ -909,7 +909,7 @@ export default function SettingsView({ data = null, analysisId = null, onBack })
                     className="mt-3 rounded-card border border-rule bg-paper px-4 py-3 text-sm text-ink-2"
                   >
                     <span className="font-bold text-ink">No providers connected yet.</span> Save an
-                    API key below or run the OpenCode CLI commands below, then click Refresh models.
+                    API key below or connect with the AI CLI below, then click Refresh models.
                   </p>
                 )}
                 <div
@@ -982,7 +982,7 @@ export default function SettingsView({ data = null, analysisId = null, onBack })
                 {selectedProvider ? (
                   <>
                     Save an API key for{' '}
-                    <span className="font-bold text-ink-2">{selectedProvider.name}</span>. OpenCode
+                    <span className="font-bold text-ink-2">{selectedProvider.name}</span>. The AI service
                     stores it in its credential store and never returns it to the browser.
                   </>
                 ) : (
@@ -1051,13 +1051,10 @@ export default function SettingsView({ data = null, analysisId = null, onBack })
 
         {/* CLI alternative */}
         <div className="mt-5 rounded-card border border-rule bg-paper p-4">
-          <h3 className="text-sm font-bold text-ink">Connect with the OpenCode CLI</h3>
+          <h3 className="text-sm font-bold text-ink">Connect with the AI CLI</h3>
           <p className="mt-1 text-sm text-muted">
-            Use the OpenCode CLI for OAuth or other credential methods, then click Refresh models.
+            Use the AI service CLI for OAuth or other credential methods, then click Refresh models.
           </p>
-          <pre className="mt-3 overflow-x-auto rounded-card border border-rule bg-paper-2 px-3 py-2.5 font-outlier text-xs leading-relaxed text-ink-2">
-            <code>{'opencode auth login\nopencode auth list'}</code>
-          </pre>
         </div>
       </Panel>
 
@@ -1241,7 +1238,7 @@ export default function SettingsView({ data = null, analysisId = null, onBack })
           )}
 
           <p className="mt-3 text-xs text-muted">
-            Structured output support is not reported by this OpenCode API.
+            Structured output support is not reported by this API.
           </p>
         </Panel>
       )}
@@ -1463,7 +1460,7 @@ export default function SettingsView({ data = null, analysisId = null, onBack })
           )}
 
           <p className="mt-4 rounded-card border border-rule bg-paper px-4 py-3 text-sm text-ink-2">
-            When enabled, selected data is sent via the local OpenCode sidecar to:{' '}
+            When enabled, selected data is sent via the local AI sidecar to:{' '}
             {providerStatement ? (
               <span className="font-bold text-ink">{providerStatement}</span>
             ) : (
@@ -1562,7 +1559,7 @@ export default function SettingsView({ data = null, analysisId = null, onBack })
             <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden />
             <span>
               Non-secret settings are saved locally to ai-settings.json. API keys live only in
-              OpenCode's credential store and are never returned to the browser.
+              the AI service's credential store and are never returned to the browser.
             </span>
           </p>
         </Panel>

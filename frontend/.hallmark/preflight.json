@@ -12,7 +12,7 @@
     "no logo mark, typographic wordmark only (user-stated)",
     "vertical top-to-bottom DFG flow (user-stated)",
     "all wiring: /api/health, /api/sample, /api/analyze, sample load, CSV upload and drop handlers",
-    "all figures and copy facts already on screen (PM4Py results)",
+    "all figures and copy facts already on screen (discovery results)",
     "React Flow diagram, TanStack Charts and Chart.js canvas charts"
   ],
   "introduce": [

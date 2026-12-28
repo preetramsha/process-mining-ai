@@ -8,7 +8,7 @@ async function parse(res) {
 // Re-uploading the same file in this session must not re-process it:
 // preview / validate / import results are memoised by file content hash
 // (SHA-256) plus the options that affect them. The API caches the same
-// way, so a page reload still hits the server cache instead of PM4Py.
+// way, so a page reload still hits the server cache instead of re-running discovery.
 
 const previewCache = new Map()
 const validateCache = new Map()

@@ -253,6 +253,13 @@ export default function ChatPanel({ analysisId = null, aiStatus = null, onOpenSe
   analysisRef.current = analysisId
   const activeIdRef = useRef(null)
   activeIdRef.current = activeId
+  // Keep the ref in sync synchronously at selection time: loadMessages
+  // compares against it after an await, and the render-time assignment
+  // above only runs once React re-renders with the new state.
+  const setActiveIdSynced = useCallback((id) => {
+    activeIdRef.current = id
+    setActiveId(id)
+  }, [])
   const scrollRef = useRef(null)
   const inputRef = useRef(null)
 
@@ -311,13 +318,13 @@ export default function ChatPanel({ analysisId = null, aiStatus = null, onOpenSe
     setSending(false)
     setDraft('')
     setConversations([])
-    setActiveId(null)
+    setActiveIdSynced(null)
     setMessages([])
     if (!analysisId) return undefined
     let cancelled = false
     loadConversations().then((list) => {
       if (cancelled || !list[0]) return
-      setActiveId(list[0].id)
+      setActiveIdSynced(list[0].id)
       loadMessages(list[0].id).catch(() => {})
     })
     return () => {
@@ -418,7 +425,7 @@ export default function ChatPanel({ analysisId = null, aiStatus = null, onOpenSe
         conversationId = body?.conversation?.id
         if (body?.conversation) {
           setConversations((prev) => [body.conversation, ...prev])
-          setActiveId(conversationId)
+          setActiveIdSynced(conversationId)
         }
       } catch {
         conversationId = null
@@ -486,7 +493,7 @@ export default function ChatPanel({ analysisId = null, aiStatus = null, onOpenSe
       const body = await createChatConversation(analysisId, 'New conversation')
       if (body?.conversation) {
         setConversations((prev) => [body.conversation, ...prev])
-        setActiveId(body.conversation.id)
+        setActiveIdSynced(body.conversation.id)
         setMessages([])
         setDraft('')
         requestAnimationFrame(() => inputRef.current?.focus())
@@ -498,7 +505,7 @@ export default function ChatPanel({ analysisId = null, aiStatus = null, onOpenSe
 
   async function selectConversation(conversationId) {
     if (sending || conversationId === activeId) return
-    setActiveId(conversationId)
+    setActiveIdSynced(conversationId)
     setMessages([])
     try {
       await loadMessages(conversationId)
@@ -520,10 +527,10 @@ export default function ChatPanel({ analysisId = null, aiStatus = null, onOpenSe
     setConversations(remaining)
     setMessages([])
     if (remaining[0]) {
-      setActiveId(remaining[0].id)
+      setActiveIdSynced(remaining[0].id)
       loadMessages(remaining[0].id).catch(() => {})
     } else {
-      setActiveId(null)
+      setActiveIdSynced(null)
     }
   }
 

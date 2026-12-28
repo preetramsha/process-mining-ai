@@ -1,5 +1,5 @@
 // Graph construction, statistics and styling for the process diagram.
-// The elements here come only from the Robyn/PM4Py DFG payload — the
+// The elements here come only from the API DFG payload — the
 // backend owns discovery, this module owns presentation.
 
 import { formatDurationShort } from '../duration'

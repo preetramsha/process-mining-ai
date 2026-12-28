@@ -1232,7 +1232,7 @@ export default function App() {
           <div className="min-w-0">
             <h1>Understand how work actually flows.</h1>
             <p className="lead mt-3">
-              PM4Py discovers the workflow, variants and bottlenecks in this event log.
+              The discovery engine maps the workflow, variants and bottlenecks in this event log.
             </p>
             <div
               role="group"
@@ -1576,7 +1576,7 @@ export default function App() {
         <CasePathTooltip tip={caseTip} />
 
         <footer className="flex flex-wrap border-t border-rule pt-5 pb-2 text-sm text-muted">
-          <span className="pr-4">PM4Py discovery</span>
+          <span className="pr-4">Process discovery</span>
           <span className="border-l border-rule pr-4 pl-4">Robyn API on port 8080</span>
           <span className="border-l border-rule pr-4 pl-4">TanStack Charts and Chart.js</span>
           <span className="border-l border-rule pl-4">Cytoscape diagram</span>
