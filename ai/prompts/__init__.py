@@ -8,6 +8,7 @@ from pathlib import Path
 PROMPT_VERSION = "v1"
 PLAN_PROMPT_VERSION = "v2"
 ASK_PROMPT_VERSION = "v1"
+CHAT_PROMPT_VERSION = "v1"
 FIXES_PROMPT_VERSION = "v1"
 PROMPTS_DIR = Path(__file__).resolve().parent
 _VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
@@ -43,6 +44,11 @@ def load_plan_prompt(version: str = PLAN_PROMPT_VERSION) -> str:
 def load_ask_prompt(version: str = ASK_PROMPT_VERSION) -> str:
     """Read the question-answering prompt ``ask_<version>.txt``."""
     return _read_prompt_file("ask", version)
+
+
+def load_chat_prompt(version: str = CHAT_PROMPT_VERSION) -> str:
+    """Read the conversational chat prompt ``chat_<version>.txt``."""
+    return _read_prompt_file("chat", version)
 
 
 def load_fixes_prompt(version: str = FIXES_PROMPT_VERSION) -> str:

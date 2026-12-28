@@ -4,7 +4,18 @@
  * All analysis data comes from `bound.toolContext` (already built, redacted and capped by
  * the Python app). Every handler validates its input defensively, never throws, updates the
  * bound session context (step / trace / tool-call count) and size-caps its JSON output.
+ *
+ * `run_python` (adapted from trading-ai-agent's tool) runs calculations in the shared
+ * `python-use/` uv venv under `python-use/sandbox_runner.py`'s audit hook, with the bound
+ * redacted context written as `context.json` inside a throwaway workspace. The source is
+ * screened first (network/subprocess/secret/path escapes rejected) and workspace is deleted
+ * after each run.
  */
+import { spawn } from "node:child_process"
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
 
 export const TOOL_NAMES = [
   "list_facts",
@@ -14,8 +25,54 @@ export const TOOL_NAMES = [
   "compare_variants",
   "get_case_summary",
   "segment",
+  "run_python",
   "submit_plan",
 ]
+
+const REPO_ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
+export const PYTHON_USE_DIR = join(REPO_ROOT, "python-use")
+
+/** Screen run_python source: reject obvious escape hatches before anything runs. */
+const PYTHON_FORBIDDEN = [
+  /\bimport\s+(?:[\w.]+\s*,\s*)*(?:os|sys|pathlib|shutil|glob|importlib|builtins|ctypes|cffi|socket|ssl|http|urllib|urllib3|requests|httpx|aiohttp|ftplib|smtplib|telnetlib|sqlite3|subprocess|multiprocessing|threading|signal|pty|fcntl|resource|pickle|marshal|shelve|code|codeop|tempfile|webbrowser|xmlrpc|asyncio|select|selectors)\b/i,
+  /\bfrom\s+(?:os|sys|pathlib|shutil|glob|importlib|builtins|ctypes|cffi|socket|ssl|http|urllib|urllib3|requests|httpx|aiohttp|ftplib|smtplib|telnetlib|sqlite3|subprocess|multiprocessing|threading|signal|pty|fcntl|resource|pickle|marshal|shelve|code|codeop|tempfile|webbrowser|xmlrpc|asyncio|select|selectors)(?:\.|\s+)/i,
+  /\b__builtins__\b/,
+  /\b__import__\s*\(/,
+  /\b(?:getattr|setattr|globals|locals|vars|compile|breakpoint)\s*\(/,
+  /\bsocket\b/i,
+  /\burllib\b/i,
+  /\brequests\b/i,
+  /\bhttp\.client\b/i,
+  /\bftplib\b/i,
+  /\bsmtplib\b/i,
+  /\bsubprocess\b/i,
+  /\bos\.(?:system|popen|environ|exec|spawn|fork|listdir|scandir|remove|unlink|rename|replace|open|read|walk|kill|setuid|setgid)\b/i,
+  /\b(?:sys|pathlib)\./i,
+  /\bos\./i,
+  /\bpopen\b/i,
+  /\bsqlite3\b/i,
+  /\bexec\s*\(/i,
+  /\beval\s*\(/i,
+  /\.\.[\\/]/,
+  /\/(Users|home|root|etc|private|var|proc|sys|dev)\//,
+  /[A-Za-z]:[\\/]/,
+  /\.env\b/i,
+  /\.sqlite3?\b/i,
+]
+
+export function pythonCodeViolation(code) {
+  const source = String(code || "")
+  return PYTHON_FORBIDDEN.some((pattern) => pattern.test(source)) ? "forbidden" : null
+}
+
+function pythonUsePython() {
+  const candidates = [
+    process.env.PYTHON_USE_PYTHON,
+    join(PYTHON_USE_DIR, ".venv", "Scripts", "python.exe"),
+    join(PYTHON_USE_DIR, ".venv", "bin", "python"),
+  ].filter(Boolean)
+  return candidates.find((p) => existsSync(p)) || null
+}
 
 export const NO_CONTEXT_ERROR =
   "No analysis context is bound to this session. Return the final answer as JSON text."
@@ -50,6 +107,8 @@ const TOOL_DESCRIPTIONS = {
     "Inspect one case summary by case_alias (format case_000 to case_999999). Read-only.",
   segment:
     "Compare groups of one attribute for a metric: duration (avg_hours), rework (rework_rate) or variant_mix (variant_share). Read-only.",
+  run_python:
+    "Run a Python calculation in the shared python-use/ uv venv (numpy, pandas, polars, scipy, scikit-learn, statsmodels, networkx). The bound redacted analysis context is loaded from context.json in the working directory (json.load(open('context.json')) gives {facts, edges, variants, cases, segments}); print results to stdout. Sandboxed: no network, subprocesses, secrets or paths outside the workspace; code using them is rejected. Fresh process per call, 20s default timeout (max 60s).",
   submit_plan:
     "Submit the final structured plan object exactly once. Only call this when the instructions ask you to submit a plan through the tool.",
 }
@@ -216,6 +275,7 @@ const FIXED_LABELS = {
   compare_variants: "Comparing variants…",
   get_case_summary: "Inspecting a case…",
   segment: "Comparing segments…",
+  run_python: "Running a Python calculation…",
   submit_plan: "Submitting the plan…",
 }
 
@@ -594,6 +654,122 @@ function handleSegment(input, data) {
   )
 }
 
+const MAX_PYTHON_CODE_CHARS = 32_000
+
+function spawnPython(python, runner, workspace, script, timeoutMs) {
+  return new Promise((resolve) => {
+    let child = null
+    let stdout = ""
+    let stderr = ""
+    let timedOut = false
+    let settled = false
+    let timer = null
+    const finish = (exitCode) => {
+      if (settled) return
+      settled = true
+      if (timer) clearTimeout(timer)
+      resolve({ exitCode, stdout, stderr, timedOut })
+    }
+    try {
+      child = spawn(python, ["-I", runner, workspace, script], {
+        cwd: workspace,
+        env: {
+          PATH: process.env.PATH || "",
+          HOME: workspace,
+          LANG: "C.UTF-8",
+          PYTHONNOUSERSITE: "1",
+          PYTHONDONTWRITEBYTECODE: "1",
+          TMPDIR: workspace,
+          TMP: workspace,
+          TEMP: workspace,
+          MPLCONFIGDIR: workspace,
+        },
+      })
+    } catch (error) {
+      resolve({ exitCode: null, stdout: "", stderr: String(error?.message || error), timedOut: false })
+      return
+    }
+    timer = setTimeout(() => {
+      timedOut = true
+      try {
+        child.kill("SIGKILL")
+      } catch {
+        // best effort
+      }
+    }, timeoutMs)
+    child.stdout?.on("data", (chunk) => {
+      if (stdout.length < 60_000) stdout += chunk.toString()
+    })
+    child.stderr?.on("data", (chunk) => {
+      if (stderr.length < 30_000) stderr += chunk.toString()
+    })
+    child.on("error", () => finish(null))
+    child.on("close", (code) => finish(code))
+  })
+}
+
+async function handleRunPython(input, data) {
+  const unknown = unknownKeysError(input, ["code", "timeoutSec"])
+  if (unknown) return { ok: false, error: unknown }
+  const code = typeof input.code === "string" ? input.code : ""
+  if (!code.trim()) return { ok: false, error: "code is required." }
+  if (code.length > MAX_PYTHON_CODE_CHARS) return { ok: false, error: "code is too long." }
+  if (pythonCodeViolation(code)) {
+    return {
+      ok: false,
+      error:
+        "run_python is for calculations on the supplied context only: code may not use the network, subprocesses, secrets, or paths outside the workspace.",
+    }
+  }
+  const timeoutSec = Number.isFinite(Number(input.timeoutSec)) && input.timeoutSec !== undefined && input.timeoutSec !== null
+    ? Math.min(60, Math.max(1, Math.trunc(Number(input.timeoutSec)) || 20))
+    : 20
+  const python = pythonUsePython()
+  if (!python) {
+    return { ok: false, error: "python-use/.venv is missing. Run `uv sync --project python-use` first." }
+  }
+  const runner = join(PYTHON_USE_DIR, "sandbox_runner.py")
+  if (!existsSync(runner)) {
+    return { ok: false, error: "python-use/sandbox_runner.py is missing; run_python cannot start without its audit sandbox." }
+  }
+  let workspace = null
+  try {
+    workspace = mkdtempSync(join(tmpdir(), "pm-python-"))
+    writeFileSync(join(workspace, "context.json"), JSON.stringify(data), "utf8")
+    const script = join(workspace, "script.py")
+    writeFileSync(script, code, "utf8")
+    const result = await spawnPython(python, runner, workspace, script, timeoutSec * 1000)
+    const cap = (text, max) => (text.length > max ? `${text.slice(0, max)}…[truncated]` : text)
+    if (result.timedOut) {
+      return {
+        ok: false,
+        error: `run_python timed out after ${timeoutSec}s.`,
+        exitCode: result.exitCode,
+        timed_out: true,
+        stdout: cap(result.stdout, 20_000),
+        stderr: cap(result.stderr, 10_000),
+      }
+    }
+    return {
+      ok: result.exitCode === 0,
+      exitCode: result.exitCode,
+      stdout: cap(result.stdout, 20_000),
+      stderr: cap(result.stderr, 10_000),
+      ...(result.exitCode === 0 ? {} : { error: `Python exited with code ${result.exitCode}.` }),
+    }
+  } catch {
+    return { ok: false, error: "run_python failed to start." }
+  } finally {
+    if (workspace) {
+      try {
+        rmSync(workspace, { recursive: true, force: true })
+      } catch {
+        // best effort
+      }
+    }
+  }
+}
+
 function handleSubmitPlan(input, bound) {
   const unknown = unknownKeysError(input, ["plan"])
   if (unknown) return { ok: false, error: unknown }
@@ -658,6 +834,12 @@ function successDetail(name, result, input) {
         return `Case ${String(safe.case_alias ?? "").trim()}`
       case "segment":
         return `${String(safe.attribute ?? "").trim()} · ${String(safe.metric ?? "").trim()} · ${Array.isArray(result?.groups) ? result.groups.length : 0} groups`
+      case "run_python":
+        return result?.timed_out
+          ? "Python timed out"
+          : result?.exitCode === 0
+            ? "Python finished"
+            : `Python exited ${result?.exitCode ?? "with an error"}`
       case "submit_plan":
         return "Plan submitted"
       default:
@@ -731,6 +913,15 @@ const TOOL_SCHEMAS = {
     required: ["attribute", "metric"],
     additionalProperties: false,
   },
+  run_python: {
+    type: "object",
+    properties: {
+      code: { type: "string", description: "Python source to execute. Load the bound context with json.load(open('context.json')) and print results to stdout." },
+      timeoutSec: { type: "number", description: "Timeout in seconds, 1-60 (default 20)." },
+    },
+    required: ["code"],
+    additionalProperties: false,
+  },
   submit_plan: {
     type: "object",
     properties: {
@@ -801,6 +992,11 @@ export function createToolkit(bridgeOrGetter = null) {
     bound.toolCalls = calls + 1
     bound.step = label
     let result
+    // run_python gets a live "running" trace entry (with its input) that is
+    // completed in place with the capped result, so the chat UI can show the
+    // call while it runs. Other tools keep the exact {tool,label,status,detail}
+    // trace shape recorded below.
+    let pythonTraceEntry = null
     try {
       if (!inputIsObject) {
         result = { ok: false, error: "Invalid tool input." }
@@ -808,6 +1004,20 @@ export function createToolkit(bridgeOrGetter = null) {
         const data = isPlainObject(bound.toolContext) ? bound.toolContext : null
         if (!data) {
           result = { ok: false, error: NO_CONTEXT_ERROR }
+        } else if (toolName === "run_python") {
+          if (!Array.isArray(bound.trace)) bound.trace = []
+          pythonTraceEntry = {
+            tool: toolName,
+            label: truncate(label, MAX_DETAIL_CHARS),
+            status: "running",
+            detail: "Running…",
+            input: sanitizeDeep(
+              { code: truncate(typeof input.code === "string" ? input.code : "", 4000), timeoutSec: input.timeoutSec ?? null },
+              { maxString: 4000, maxArray: 20, maxDepth: 4, maxKeys: 20 },
+            ),
+          }
+          bound.trace.push(pythonTraceEntry)
+          result = await handleRunPython(input, data)
         } else {
           result = runHandler(toolName, input, bound, data)
         }
@@ -818,12 +1028,14 @@ export function createToolkit(bridgeOrGetter = null) {
     if (!isPlainObject(result)) result = { ok: false, error: "Tool execution failed." }
     result = fitResultSize(result, MAX_TOOL_OUTPUT_CHARS)
     const ok = result.ok === true
-    recordTrace(bound, {
-      tool: toolName,
-      label,
-      status: ok ? "completed" : "error",
-      detail: ok ? successDetail(toolName, result, input) : typeof result.error === "string" && result.error ? result.error : "Tool call failed.",
-    })
+    const detail = ok ? successDetail(toolName, result, input) : typeof result.error === "string" && result.error ? result.error : "Tool call failed."
+    if (pythonTraceEntry) {
+      pythonTraceEntry.status = ok ? "completed" : "error"
+      pythonTraceEntry.detail = truncate(detail, MAX_DETAIL_CHARS)
+      pythonTraceEntry.result = sanitizeDeep(result, { maxString: 4000, maxArray: 50, maxDepth: 6, maxKeys: 50 })
+    } else {
+      recordTrace(bound, { tool: toolName, label, status: ok ? "completed" : "error", detail })
+    }
     bound.step = "Thinking…"
     return result
   }

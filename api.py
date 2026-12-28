@@ -16,6 +16,7 @@ import pandas as pd
 import pm4py
 from robyn import ALLOW_CORS, Response, Robyn, jsonify
 
+from appdb import get_db as _get_db
 from ai import client as ai_client
 from ai import facts as ai_facts
 from ai import fixes as ai_fixes
@@ -391,15 +392,17 @@ async def analyze_upload(request):
 # do not re-upload or re-parse the file. Small, single-process by design.
 # Re-uploading identical file bytes (same parser + delimiter) reuses the
 # stored upload and its preview instead of parsing/detecting again, and
-# successful imports are recorded in _HISTORY so recent files can be
+# successful imports are recorded in SQLite (appdb.py) so recent files can be
 # reopened from cache via the history button.
 
 _UPLOADS = {}
 _UPLOAD_BY_CONTENT = OrderedDict()  # (sha256, extension, delimiter) -> upload_id
 _PREVIEW_CACHE = OrderedDict()      # same content key -> preview payload
-_HISTORY = OrderedDict()            # history_id -> {metadata..., analysis, import}
 _MAX_UPLOADS = 3
-_MAX_HISTORY = 5
+# Import history itself is persisted in SQLite (db/app.db via appdb.py) so
+# recent uploads — and their ?upload=<uuid> links — survive an API restart.
+# Parsed uploads above stay in memory (bounded): only the resulting
+# analysis JSON + metadata are stored.
 
 
 def _evict_upload(upload_id):
@@ -468,13 +471,14 @@ def _record_history(cache_key, payload):
     Re-importing the same thing reuses the same UUID."""
     meta, analysis = payload["import"], payload["analysis"]
     summary = analysis.get("summary", {})
-    entry = next((e for e in _HISTORY.values() if e.get("cache_key") == cache_key), None)
-    history_id = entry["id"] if entry else str(uuid.uuid4())
+    db = _get_db()
+    existing_id = db.find_history_id_by_cache_key(cache_key)
+    history_id = existing_id or str(uuid.uuid4())
     meta["history_id"] = history_id
     analysis_id = analysis.get("analysis_id")
     if analysis_id:
         meta["analysis_id"] = analysis_id
-    _HISTORY[history_id] = {
+    db.record_history({
         "id": history_id,
         "cache_key": cache_key,
         "analysis_id": analysis_id,
@@ -489,10 +493,7 @@ def _record_history(cache_key, payload):
         "activities": summary.get("activities", 0),
         "analysis": analysis,
         "import": meta,
-    }
-    _HISTORY.move_to_end(history_id)
-    while len(_HISTORY) > _MAX_HISTORY:
-        _HISTORY.popitem(last=False)
+    })
     return history_id
 
 
@@ -783,11 +784,7 @@ async def import_run(request):
 
 @app.get("/api/import/history")
 async def import_history_list():
-    items = [
-        {k: v for k, v in entry.items() if k not in ("analysis", "import", "cache_key")}
-        for entry in reversed(list(_HISTORY.values()))
-    ]
-    return jsonify({"history": items})
+    return jsonify({"history": _get_db().list_history()})
 
 
 @app.post("/api/import/history/load")
@@ -796,10 +793,9 @@ async def import_history_load(request):
         body = _request_json(request)
     except Exception as exc:  # noqa: BLE001
         return jsonify({"error": f"Invalid JSON body: {exc}"})
-    entry = _HISTORY.get(body.get("history_id") or body.get("id", ""))
+    entry = _get_db().get_history(body.get("history_id") or body.get("id", ""))
     if entry is None:
         return jsonify({"error": "That upload is no longer in history. Please upload the file again."})
-    _HISTORY.move_to_end(entry["id"])
     analysis_id = entry["analysis"].get("analysis_id") or entry.get("analysis_id")
     if analysis_id:
         _AI.store.get(analysis_id)
@@ -814,7 +810,7 @@ async def import_history_load(request):
 
 @app.post("/api/import/history/clear")
 async def import_history_clear(request):
-    _HISTORY.clear()
+    _get_db().clear_history()
     return jsonify({"history": []})
 
 
@@ -1098,6 +1094,121 @@ async def ai_ask(request):
             raise ValueError("analysis_id is required")
         snapshot = _AI.start_ask(analysis_id, body.get("question"))
         return jsonify(snapshot)
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": str(exc)})
+
+
+@app.post("/api/ai/chat")
+async def ai_chat(request):
+    guard = _ai_post_guard(request)
+    if guard:
+        return jsonify(guard)
+    try:
+        body = _request_json(request)
+        if not isinstance(body, dict):
+            raise ValueError("Body must be a JSON object")
+        analysis_id = str(body.get("analysis_id") or "").strip()
+        if not analysis_id:
+            raise ValueError("analysis_id is required")
+        snapshot = _AI.start_chat(analysis_id, body.get("messages"))
+        return jsonify(snapshot)
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": str(exc)})
+
+
+# ------------------------------------------------------- chat conversations
+# Conversations + messages persist in SQLite (db/app.db via appdb.py).
+# Sending a message appends the user turn, starts the chat job (history is
+# read back from SQLite), and the job runner appends the assistant reply
+# with its tool calls when it finishes. Bodies follow the codebase's
+# POST-with-JSON style instead of path/query parameters.
+
+@app.post("/api/chat/conversations")
+async def chat_conversations_list(request):
+    guard = _ai_post_guard(request)
+    if guard:
+        return jsonify(guard)
+    try:
+        body = _request_json(request)
+        analysis_id = str(body.get("analysis_id") or "").strip()
+        if not analysis_id:
+            raise ValueError("analysis_id is required")
+        return jsonify({"conversations": _get_db().list_conversations(analysis_id)})
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": str(exc)})
+
+
+@app.post("/api/chat/conversations/create")
+async def chat_conversation_create(request):
+    guard = _ai_post_guard(request)
+    if guard:
+        return jsonify(guard)
+    try:
+        body = _request_json(request)
+        analysis_id = str(body.get("analysis_id") or "").strip()
+        if not analysis_id:
+            raise ValueError("analysis_id is required")
+        title = body.get("title") if isinstance(body.get("title"), str) else "New conversation"
+        conversation = _get_db().create_conversation(analysis_id, title)
+        return jsonify({"conversation": conversation})
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": str(exc)})
+
+
+@app.post("/api/chat/conversations/get")
+async def chat_conversation_get(request):
+    guard = _ai_post_guard(request)
+    if guard:
+        return jsonify(guard)
+    try:
+        body = _request_json(request)
+        conversation_id = str(body.get("id") or body.get("conversation_id") or "").strip()
+        conversation = _get_db().get_conversation(conversation_id)
+        if conversation is None:
+            raise ValueError("Conversation not found.")
+        return jsonify({"conversation": conversation})
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": str(exc)})
+
+
+@app.post("/api/chat/conversations/delete")
+async def chat_conversation_delete(request):
+    guard = _ai_post_guard(request)
+    if guard:
+        return jsonify(guard)
+    try:
+        body = _request_json(request)
+        conversation_id = str(body.get("id") or body.get("conversation_id") or "").strip()
+        deleted = _get_db().delete_conversation(conversation_id)
+        return jsonify({"ok": True, "deleted": deleted})
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": str(exc)})
+
+
+@app.post("/api/chat/send")
+async def chat_send(request):
+    guard = _ai_post_guard(request)
+    if guard:
+        return jsonify(guard)
+    try:
+        body = _request_json(request)
+        conversation_id = str(body.get("conversation_id") or "").strip()
+        content = body.get("content")
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("content is required")
+        content = content.strip()
+        if len(content) > ai_service.MAX_CHAT_MESSAGE_CHARS:
+            raise ValueError(f"Message is too long (maximum {ai_service.MAX_CHAT_MESSAGE_CHARS} characters)")
+        db = _get_db()
+        conversation = db.get_conversation(conversation_id)
+        if conversation is None:
+            raise ValueError("Conversation not found.")
+        # Validate before appending so a rejected turn (AI off, expired
+        # analysis) leaves no half-written thread in SQLite.
+        _AI.ensure_chat_ready(conversation["analysisId"])
+        user_message = db.append_message(conversation_id, "user", content)
+        snapshot = _AI.start_chat(conversation["analysisId"], conversation_id=conversation_id)
+        return jsonify({"user_message": user_message, "job": snapshot})
     except Exception as exc:  # noqa: BLE001
         return jsonify({"error": str(exc)})
 

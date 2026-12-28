@@ -16,6 +16,7 @@ from unittest import mock
 import pandas as pd
 
 import api
+import appdb
 from ai import client as ai_client
 from ai import facts as ai_facts
 from ai import plan as ai_plan
@@ -114,6 +115,7 @@ class ServiceTestCase(unittest.TestCase):
         self._env = mock.patch.dict(os.environ, {
             "AI_SETTINGS_PATH": self.settings_path,
             "AI_TOKEN_FILE": self.token_file,
+            "APP_DB_PATH": str(Path(self._tmp.name) / "app.db"),
         })
         self._env.start()
         self.addCleanup(self._env.stop)
@@ -702,6 +704,7 @@ class ApiEndpointsTest(unittest.TestCase):
         self._env = mock.patch.dict(os.environ, {
             "AI_SETTINGS_PATH": self.settings_path,
             "AI_TOKEN_FILE": self.token_file,
+            "APP_DB_PATH": str(Path(self._tmp.name) / "app.db"),
         })
         self._env.start()
         self.addCleanup(self._env.stop)
@@ -718,6 +721,9 @@ class ApiEndpointsTest(unittest.TestCase):
         api._AI.store = self._old_store
         api._AI.jobs = self._old_jobs
         api._AI.cache = self._old_cache
+        # Close the temp SQLite connection before TemporaryDirectory cleanup
+        # (Windows cannot delete a file an open sqlite connection holds).
+        appdb.close_db(Path(self._tmp.name) / "app.db")
 
     def test_sample_has_analysis_id_and_preview_works(self):
         sample = self.client.get("/api/sample").json()

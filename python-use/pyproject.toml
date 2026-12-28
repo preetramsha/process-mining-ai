@@ -1,0 +1,21 @@
+[project]
+name = "python-use"
+version = "0.1.0"
+description = "Python environment for the AI analyst's run_python tool (calculations only, on the redacted tool context)"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=1.26",
+    "pandas>=2.2",
+    "polars[rtcompat]>=2.2.0",
+    "scipy>=1.17.1",
+    "scikit-learn>=1.9.1",
+    "statsmodels>=0.15.0",
+    "networkx>=3.0",
+]
+
+# Dependencies-only ("virtual") project: uv sync installs the dependencies
+# into .venv but does not build/install this project itself, so no
+# build backend or package layout is needed. Mirrors trading-ai-agent's
+# python-use/ setup. Create the env with: uv sync --project python-use
+[tool.uv]
+package = false

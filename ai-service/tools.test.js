@@ -138,7 +138,7 @@ function makeFakePluginContext() {
 }
 
 describe("toolkit basics", () => {
-  test("exposes the 8 exact tool names with strict schemas and codemode disabled", () => {
+  test("exposes the 9 exact tool names with strict schemas and codemode disabled", () => {
     const { toolkit } = setup()
     expect(TOOL_NAMES).toEqual([
       "list_facts",
@@ -148,6 +148,7 @@ describe("toolkit basics", () => {
       "compare_variants",
       "get_case_summary",
       "segment",
+      "run_python",
       "submit_plan",
     ])
     expect(toolkit.tools.map((t) => t.name)).toEqual(TOOL_NAMES)
@@ -174,7 +175,7 @@ describe("toolkit basics", () => {
   })
 
   test("returns no-context error when the bound context has no toolContext, and records error traces", async () => {
-    const { execute, context } = setup(null)
+    const { execute, context } = setup(null, { maxSteps: 50 })
     for (const name of TOOL_NAMES) {
       const result = await execute(name, {})
       expect(result.ok).toBe(false)

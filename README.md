@@ -15,6 +15,7 @@ Prerequisites: Python 3.12 + [uv](https://docs.astral.sh/uv/), Node 18+, and
 
 ```powershell
 uv sync
+uv sync --project python-use   # AI run_python venv (numpy/pandas/polars/scipy/…)
 cd frontend; npm install; cd ..
 cd ai-service; bun install; cd ..
 ```
@@ -219,6 +220,17 @@ slow model calls (verified with a slow fake sidecar and a 15–29 s real plan).
 | `POST /api/ai/cancel` | cancel job and its OpenCode session |
 | `POST /api/ai/suggest-fixes` | import fix suggestions for an upload + mapping/options |
 | `POST /api/ai/ask` | start "Ask about this process" job |
+| `POST /api/ai/chat` | start a Chat turn (history in, plain-text reply; `run_python` available) |
+
+The left-side navbar holds Dashboard / Chat / History / Settings. Chat
+(`?view=chat`) is a persistent per-analysis conversation (SQLite-backed,
+`db/app.db`, via `POST /api/chat/send` and the conversation endpoints) with
+live, expandable tool calls; the AI can also run calculations via the
+sandboxed `run_python` tool in the separate `python-use/` uv venv
+(`uv sync --project python-use`), over the same redacted tool context.
+Import history is likewise persisted in `db/app.db`, so recent uploads and
+their `?upload=<uuid>` links survive API restarts. See
+`how-to-deploy-run.md` for the full run/deploy guide.
 
 Analysis responses now include a documented additive `analysis_id` field
 (`/api/sample`, `/api/analyze`, `/api/import`, `/api/import/history/load`);

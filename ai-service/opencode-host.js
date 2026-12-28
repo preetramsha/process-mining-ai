@@ -625,6 +625,9 @@ function cloneTrace(trace) {
       label: entry.label,
       status: entry.status,
       detail: entry.detail,
+      // Only run_python entries carry input/result (capped in tools.js); absent otherwise.
+      ...(entry.input !== undefined ? { input: entry.input } : {}),
+      ...(entry.result !== undefined ? { result: entry.result } : {}),
     }))
 }
 

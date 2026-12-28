@@ -292,3 +292,32 @@ export async function suggestAiFixes(payload) {
 export async function askAi(analysisId, question) {
   return parse(await postAiJson('/api/ai/ask', { analysis_id: analysisId, question }))
 }
+
+// Conversational chat: send the recent [{role, content}] history; poll the
+// returned job with fetchAiJob (its trace carries live tool calls).
+export async function startAiChat(analysisId, messages) {
+  return parse(await postAiJson('/api/ai/chat', { analysis_id: analysisId, messages }))
+}
+
+// Persistent chat conversations (SQLite in db/app.db server-side). Sending
+// appends the user message server-side and returns the started job; poll it
+// with fetchAiJob, then refetch the conversation for the persisted reply.
+export async function fetchChatConversations(analysisId) {
+  return parse(await postAiJson('/api/chat/conversations', { analysis_id: analysisId }))
+}
+
+export async function createChatConversation(analysisId, title) {
+  return parse(await postAiJson('/api/chat/conversations/create', { analysis_id: analysisId, title }))
+}
+
+export async function fetchChatConversation(conversationId) {
+  return parse(await postAiJson('/api/chat/conversations/get', { id: conversationId }))
+}
+
+export async function deleteChatConversation(conversationId) {
+  return parse(await postAiJson('/api/chat/conversations/delete', { id: conversationId }))
+}
+
+export async function sendChatMessage(conversationId, content) {
+  return parse(await postAiJson('/api/chat/send', { conversation_id: conversationId, content }))
+}

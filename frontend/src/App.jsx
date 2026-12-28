@@ -5,16 +5,11 @@ import gsap from 'gsap'
 import {
   AlertTriangle,
   ArrowRight,
-  Check,
   ChevronDown,
   ChevronUp,
   FileUp,
-  History,
-  Link2,
   RefreshCw,
-  Settings,
   Sparkles,
-  X,
 } from 'lucide-react'
 import {
   cancelAiJob,
@@ -41,7 +36,10 @@ import {
 } from './components/Charts'
 import AiInsightsPanel from './components/AiInsightsPanel'
 import AskPanel from './components/AskPanel'
+import ChatPanel from './components/ChatPanel'
+import HistoryPanel from './components/HistoryPanel'
 import ImportWizard from './components/ImportWizard'
+import LeftNav from './components/LeftNav'
 import Panel from './components/Panel'
 import PlanCharts, { ChartWhy } from './components/PlanCharts'
 import ProcessDiagram from './components/ProcessDiagram'
@@ -119,10 +117,16 @@ function uploadLink(id) {
   return url.toString()
 }
 
-// Settings is a view (not a route): ?view=settings keeps ?upload= intact.
+// Main views are ?view= params (not routes): ?view=settings|chat|history
+// keeps ?upload= intact; the dashboard has no param.
+function readViewParam() {
+  const value = new URLSearchParams(window.location.search).get('view')
+  return value === 'settings' || value === 'chat' || value === 'history' ? value : 'dashboard'
+}
+
 function syncViewParam(view) {
   const url = new URL(window.location.href)
-  if (view === 'settings') url.searchParams.set('view', 'settings')
+  if (view && view !== 'dashboard') url.searchParams.set('view', view)
   else url.searchParams.delete('view')
   window.history.replaceState(null, '', url)
 }
@@ -511,11 +515,7 @@ function CasesPanel({
 }
 
 export default function App() {
-  const [view, setView] = useState(() =>
-    new URLSearchParams(window.location.search).get('view') === 'settings'
-      ? 'settings'
-      : 'dashboard',
-  )
+  const [view, setView] = useState(readViewParam)
   const [dashboardView, setDashboardView] = useState(readDashboardView)
   const [upload, setUpload] = useState(null)
   const [sourceName, setSourceName] = useState('Sample e-commerce log')
@@ -528,8 +528,8 @@ export default function App() {
   const [visibleCaseCount, setVisibleCaseCount] = useState(100)
   const [caseTip, setCaseTip] = useState(null)
   // Recently imported files (served from the API cache): reopening one
-  // restores its analysis without re-processing the upload.
-  const [historyOpen, setHistoryOpen] = useState(false)
+  // restores its analysis without re-processing the upload. Shown as the
+  // History view, reached from the left navbar.
   const [historyItems, setHistoryItems] = useState([])
   const [historyLoading, setHistoryLoading] = useState(false)
   const [historyError, setHistoryError] = useState(null)
@@ -601,7 +601,7 @@ export default function App() {
       .catch(() => {
         if (cancelled) return
         setBookmarkError(
-          'This upload link is no longer available — the API may have been restarted since it was created. Upload the file again to get a fresh link.',
+          'This upload link is no longer in history — it may have been cleared or pruned. Upload the file again to get a fresh link.',
         )
         syncUploadParam(null)
       })
@@ -620,7 +620,7 @@ export default function App() {
       setSourceName(body.import?.filename ?? item.filename)
       setBookmarkError(null)
       syncUploadParam(item.id)
-      setHistoryOpen(false)
+      changeView('dashboard')
     } catch (e) {
       setHistoryError(e.message)
     } finally {
@@ -687,9 +687,9 @@ export default function App() {
     }
   }, [caseTip])
 
-  // ---- AI status (refreshed whenever the dashboard is shown) --------------
+  // ---- AI status (refreshed whenever the dashboard or chat is shown) -------
   useEffect(() => {
-    if (view !== 'dashboard') return undefined
+    if (view !== 'dashboard' && view !== 'chat') return undefined
     let cancelled = false
     fetchAiStatus()
       .then((body) => {
@@ -1133,6 +1133,7 @@ export default function App() {
   function changeView(nextView) {
     setView(nextView)
     syncViewParam(nextView)
+    if (nextView === 'history') refreshHistory()
     window.scrollTo({ top: 0 })
   }
 
@@ -1153,11 +1154,7 @@ export default function App() {
   // Keep the view in sync if the URL changes through browser navigation.
   useEffect(() => {
     const onPopState = () => {
-      const next =
-        new URLSearchParams(window.location.search).get('view') === 'settings'
-          ? 'settings'
-          : 'dashboard'
-      setView(next)
+      setView(readViewParam())
     }
     window.addEventListener('popstate', onPopState)
     return () => window.removeEventListener('popstate', onPopState)
@@ -1183,47 +1180,25 @@ export default function App() {
     : []
 
   return (
-    <div className="min-h-dvh bg-paper font-body text-ink">
-      {/* Top bar: a plain wordmark, the dataset name and the API state */}
-      <header className="sticky top-0 z-40 border-b border-rule bg-paper">
+    <div className="min-h-dvh bg-paper pl-[76px] font-body text-ink lg:pl-56">
+      {/* Top bar: wordmark (the left navbar carries it on large screens) and
+          the dataset name. Settings, History, Chat and the API state live in
+          the left navbar. */}
+      <header className="sticky top-0 z-30 border-b border-rule bg-paper">
         <div className="container flex h-16 items-center justify-between gap-4">
-          <div className="text-base font-bold whitespace-nowrap text-ink">Process Mining AI</div>
-
-          <div className="flex items-center gap-4">
-            <span className="hidden max-w-56 truncate text-sm text-muted md:inline">{sourceName}</span>
-            <button
-              type="button"
-              onClick={() => changeView(view === 'settings' ? 'dashboard' : 'settings')}
-              aria-label={view === 'settings' ? 'Back to dashboard' : 'Open settings'}
-              aria-pressed={view === 'settings'}
-              title={view === 'settings' ? 'Back to dashboard' : 'Settings'}
-              className={`inline-flex h-9 w-9 items-center justify-center rounded-card border transition-colors ${
-                view === 'settings'
-                  ? 'border-accent text-accent'
-                  : 'border-rule text-muted hover:border-accent hover:text-accent'
-              }`}
-            >
-              <Settings className="h-4 w-4" aria-hidden />
-            </button>
-            <span
-              role="status"
-              className={`inline-flex items-center gap-2 rounded-pill border px-3 py-1.5 text-sm font-medium whitespace-nowrap ${
-                apiOnline ? 'border-accent text-ink' : 'border-error text-error'
-              }`}
-            >
-              <span className="relative flex h-2 w-2" aria-hidden>
-                {apiOnline && (
-                  <span className="motion-safe:animate-ping absolute inline-flex h-full w-full rounded-pill bg-accent opacity-60" />
-                )}
-                <span
-                  className={`relative inline-flex h-2 w-2 rounded-pill ${apiOnline ? 'bg-accent' : 'bg-error'}`}
-                />
-              </span>
-              {apiOnline ? 'API online' : 'API offline'}
-            </span>
+          <div className="text-base font-bold whitespace-nowrap text-ink lg:invisible">
+            Process Mining AI
           </div>
+          <span className="min-w-0 truncate text-sm text-muted">{sourceName}</span>
         </div>
       </header>
+
+      <LeftNav
+        view={view}
+        onNavigate={changeView}
+        historyCount={historyItems.length}
+        apiOnline={apiOnline}
+      />
 
       <main className="container space-y-6 py-8">
         {view === 'settings' ? (
@@ -1231,6 +1206,24 @@ export default function App() {
             data={data ?? null}
             analysisId={data?.analysis_id ?? null}
             onBack={() => changeView('dashboard')}
+          />
+        ) : view === 'chat' ? (
+          <ChatPanel
+            analysisId={analysisId}
+            aiStatus={aiStatus}
+            onOpenSettings={() => changeView('settings')}
+          />
+        ) : view === 'history' ? (
+          <HistoryPanel
+            items={historyItems}
+            loading={historyLoading}
+            error={historyError}
+            loadingId={historyLoadingId}
+            copiedId={copiedId}
+            onOpen={openHistoryItem}
+            onCopy={copyHistoryLink}
+            onClear={clearUploadHistory}
+            onClose={() => changeView('dashboard')}
           />
         ) : (
           <>
@@ -1312,23 +1305,6 @@ export default function App() {
                 <FileUp className="h-4 w-4" aria-hidden />
                 {dragging ? 'Drop the file to start the import' : 'Upload event log'}
               </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setHistoryOpen((v) => !v)
-                  refreshHistory()
-                }}
-                aria-expanded={historyOpen}
-                className="inline-flex h-10 items-center gap-2 rounded-card border border-rule px-4 text-sm font-bold whitespace-nowrap text-ink hover:border-accent hover:text-accent"
-              >
-                <History className="h-4 w-4" aria-hidden />
-                History
-                {historyItems.length > 0 && (
-                  <span className="num inline-flex h-5 min-w-5 items-center justify-center rounded-pill bg-paper-3 px-1.5 text-xs font-bold text-ink">
-                    {historyItems.length}
-                  </span>
-                )}
-              </button>
             </div>
             <p className="mt-3 ml-auto max-w-sm text-right text-xs text-muted">
               CSV, Excel (.xlsx) or XES. Columns are mapped in the import wizard; dropping a file
@@ -1337,92 +1313,6 @@ export default function App() {
             </p>
           </div>
         </section>
-
-        {historyOpen && (
-          <Panel
-            title="Recent uploads"
-            subtitle="Cached imports — reopening one restores its data without re-processing the file. Use a row's link button to copy a bookmarkable URL (?upload=<uuid>)."
-            actions={
-              <div className="flex items-center gap-2">
-                {historyItems.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={clearUploadHistory}
-                    className="text-sm font-medium text-error hover:underline"
-                  >
-                    Clear history
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => setHistoryOpen(false)}
-                  aria-label="Close history"
-                  className="rounded-card border border-rule p-1.5 text-muted hover:text-ink"
-                >
-                  <X className="h-4 w-4" aria-hidden />
-                </button>
-              </div>
-            }
-          >
-            {historyError && (
-              <p role="alert" className="text-sm text-error">
-                {historyError}
-              </p>
-            )}
-            {historyLoading && historyItems.length === 0 && (
-              <p className="text-sm text-muted">Loading history…</p>
-            )}
-            {!historyLoading && !historyError && historyItems.length === 0 && (
-              <p className="text-sm text-muted">
-                No files have been imported yet. Upload an event log and it will appear here.
-              </p>
-            )}
-            {historyItems.length > 0 && (
-              <ul className="divide-y divide-rule">
-                {historyItems.map((item) => (
-                  <li key={item.id} className="flex items-center gap-2 py-1">
-                    <button
-                      type="button"
-                      disabled={historyLoadingId === item.id}
-                      onClick={() => openHistoryItem(item)}
-                      className="flex min-w-0 flex-1 flex-wrap items-center gap-x-4 gap-y-1 py-2 text-left disabled:opacity-60"
-                    >
-                      <span className="min-w-0 flex-1 basis-56">
-                        <span className="block truncate text-sm font-bold text-ink">
-                          {item.filename}
-                        </span>
-                        <span className="mt-0.5 block text-xs text-muted">
-                          {item.format} · {new Date(item.imported_at).toLocaleString()} ·{' '}
-                          <span className="num">{item.rows}</span> rows
-                        </span>
-                      </span>
-                      <span className="num text-xs whitespace-nowrap text-muted">
-                        {item.cases} cases · {item.events} events · {item.activities} activities
-                      </span>
-                      <span className="inline-flex items-center gap-1 text-sm font-bold whitespace-nowrap text-accent">
-                        {historyLoadingId === item.id ? 'Loading…' : 'Load data'}
-                        <ArrowRight className="h-4 w-4" aria-hidden />
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => copyHistoryLink(item)}
-                      aria-label={`Copy bookmark link for ${item.filename}`}
-                      title="Copy bookmark link (?upload=<uuid>)"
-                      className="shrink-0 rounded-card border border-rule p-2 text-muted hover:border-accent hover:text-accent"
-                    >
-                      {copiedId === item.id ? (
-                        <Check className="h-4 w-4 text-accent" aria-hidden />
-                      ) : (
-                        <Link2 className="h-4 w-4" aria-hidden />
-                      )}
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </Panel>
-        )}
 
         {bookmarkError && (
           <motion.div

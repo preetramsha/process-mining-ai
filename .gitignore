@@ -8,8 +8,14 @@ wheels/
 
 # Virtual environments
 .venv
+python-use/.venv/
 
 # AI sidecar / runtime (local only)
 /data/
 /ai-settings.json
 ai-service/node_modules/
+
+# Local SQLite database (db/app.db; schema/code is committed, data is not)
+/db/*.db
+/db/*.db-wal
+/db/*.db-shm

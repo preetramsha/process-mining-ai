@@ -18,6 +18,7 @@ so memory stays predictable like the other caches in ``api.py``.
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 import uuid
@@ -60,12 +61,27 @@ class JobContext:
         for entry in trace[:50]:
             if not isinstance(entry, dict):
                 continue
-            cleaned.append({
+            item = {
                 "tool": str(entry.get("tool") or "")[:80],
                 "label": str(entry.get("label") or "")[:200],
                 "status": str(entry.get("status") or "completed")[:40],
                 "detail": str(entry.get("detail") or "")[:240],
-            })
+            }
+            # run_python entries carry capped input/result for expandable tool
+            # calls in the chat UI; everything else stays label/detail only.
+            for key in ("input", "result"):
+                if entry.get(key) is not None:
+                    try:
+                        encoded = json.dumps(entry[key], ensure_ascii=False, default=str)
+                    except (TypeError, ValueError):
+                        continue
+                    if len(encoded) > 6000:
+                        encoded = encoded[:5999] + "…"
+                    try:
+                        item[key] = json.loads(encoded)
+                    except ValueError:
+                        item[key] = encoded
+            cleaned.append(item)
         self._manager._set_trace(self.job_id, cleaned)
 
     def raise_if_cancelled(self) -> None:
